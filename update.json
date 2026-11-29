@@ -1,8 +1,8 @@
 {
-  "version": "1.39.6",
-  "url": "https://github.com/13535037476/eew-monitor/releases/latest/download/ZhenXianEEW-Setup-1.39.6.exe",
-  "size": 57357937,
-  "sha256": "bd2fcf57b12bd5e3786db678e9abb0d15ae867f4157cf7edb502b9ee3338be68",
-  "notes": "· 归档包不带 advancedHypocenterData，却会覆盖同一事件的实时记录，导致细节行时有时无；现在按 uuid 缓存，覆盖时贴回去\n· GQ 是长连接推流（每秒测站/心跳包），面板频率从「20s」改成「流」，悬停可看已收包数与最后一包时间\n· GQ 卡片门槛跟「全球检测最小震级」走（以前写死 2.5，调到 M1 也看不到小事件）\n· 新增 /api/gq/debug：连的哪台、收了多少包、缓存多少事件、最新事件的解算细节",
-  "published": "2026-11-22"
+  "version": "1.40.0",
+  "url": "https://github.com/13535037476/eew-monitor/releases/latest/download/震线EEW-Setup-1.40.0.exe",
+  "size": 48262026,
+  "sha256": "be23faa825e89d8de0a7d723e0b1f1ce2a9b52c8d9ff443e4ca7150d68f1e6b2",
+  "notes": "· 台站亮灯对齐官方 GlobalQuake：以前 90 秒就熄、门槛 1.05 倍噪声底，波前没扫完就黑一片；现在亮 300 秒（可调 60~900）、1.0 倍即算有动静，台站上限提到 8000\n· 新增「检测详情弹窗」：对齐官方 Earthquake detected 面板——编号轮播（‹ ›切换多起同时检测）、震级标尺、预估震度/质量徽章、台站比、深度/N-S/E-W/发震误差、匹配率；点面板直接把镜头切过去\n· 设置新增「全球检测（GQ）」区：检测详情弹窗开关、台站光晕开关、台站灵敏度滑杆（0.5×~3×）、亮灯保持时长滑杆\n· GQ 灵敏度乘在着色曲线上：往右拉＝微动也亮（官方那种满屏反应），往左拉＝只有明显摇晃才亮",
+  "published": "2026-11-29"
 }

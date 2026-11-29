@@ -84,7 +84,7 @@ def user_dir(name):
 
 def user_file(name, fn):
     return os.path.join(user_dir(name), fn)
-VERSION = "1.39.6"
+VERSION = "1.40.0"
 APP_NAME = "震线 EEW"
 HOMEPAGE = "https://github.com/13535037476/eew-monitor"
 INSTALL_FILE = os.path.join(APP_DIR, "install.json")
@@ -392,6 +392,19 @@ def _gq_min_mag():
     except (TypeError, ValueError):
         v = 3.0
     return max(0.5, min(8.0, v))
+
+
+def _gq_sta_hold():
+    """GQ 台站亮灯保持秒数（设置 gqStaHold，60~900，默认 300）。
+
+    官方客户端里台站亮起后整个事件期间都保持着；以前固定 90 秒，
+    波前还没扫完就熄一大片，看上去就是「人家满屏亮、我们只有几个点」。
+    """
+    try:
+        v = float(_load_settings().get("gqStaHold", 300))
+    except (TypeError, ValueError):
+        v = 300.0
+    return max(60.0, min(900.0, v))
 
 # 桌面版：声音交给 Windows 直接播，绕开浏览器自动播放限制
 DESKTOP = os.environ.get("EEW_DESKTOP") == "1"
@@ -1937,7 +1950,8 @@ def build_state():
             gq_multi = gq_client.active_events(min_mag=max(1.0, min(minmag, 5.0)), limit=6)
             if gq_multi:
                 eew["GQ"] = gq_multi[0]
-            gq_act = gq_client.active_intensities()
+            gq_act = gq_client.active_intensities(
+                max_age=_gq_sta_hold(), min_val=1.0)
         # 多事件适配：同时进行的地震全部交给前端（中日各一 + GQ 最多 6 起），
         # 前端据此画多个震中、卡片可切换
         eew_list = [eew[c] for c in ("JP", "CN", "TW") if eew.get(c) and eew[c].get("active")]
@@ -3025,6 +3039,31 @@ class Handler(SimpleHTTPRequestHandler):
             publish()
             self._json(res)
             return
+        if path == "/api/debug/eew":
+            # 临时调试口：灌一条假 EEW 走真实链路（验证录屏/卡片联动用）。
+            # kind=gq 的走 GQ 客户端的事件池（前端 eew_list 里 kind==='gq' 才认），
+            # 其余进 JP/CN/TW 槽位。要登录才能灌。
+            if not self._user():
+                return self._json({"ok": False, "error": "未登录"}, 401)
+            ev = dict(body.get("ev") or {})
+            if not ev.get("country"):
+                return self._json({"ok": False, "error": "缺 country"}, 400)
+            for k, v in (("cancel", False), ("training", False), ("warn", False),
+                         ("final", False), ("serial", 1), ("kind", ""),
+                         ("source", "debug"), ("is_sea", False)):
+                ev.setdefault(k, v)
+            if ev.get("kind") == "gq":
+                ev.setdefault("gq_live", True)
+                ev.setdefault("event_id", ev.get("uid") or "DBG")
+                try:
+                    gq_client.CLIENT._keep(ev)
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)[:120]}, 500)
+            else:
+                with LOCK:
+                    _apply_eew(ev)
+            publish()
+            return self._json({"ok": True})
         if path == "/api/sim":
             self._sim(body)
             return

@@ -193,6 +193,8 @@
     settings: Object.assign({
       sound: true, speech: false, thJp: 4.5, thCn: 6, gqMag: 3,
       gqAlert: 4.5, notify: true,      // GQ 弹窗门槛 / 桌面通知
+      gqSens: 1, gqHold: 300,          // GQ 台站灵敏度 / 亮灯保持秒数（跟官方对齐用）
+      gqPop: true, gqHalo: true,       // 检测详情弹窗 / 台站光晕
       follow: true,                    // 有地震就飞到震中，没地震回中日全景
       quiet: false, quietFrom: 23, quietTo: 7, quietMag: 5.5,   // 夜间免打扰
 
@@ -1854,6 +1856,8 @@
     const act = state.gqAct;
     if (!act || !act.length || !state.gqSt.length) return;
     const K = Math.pow(50000, 0.25);          // = 14.953…
+    const sens = Math.max(0.3, Math.min(3, Number(state.settings.gqSens ?? 1) || 1));
+    const haloOn = state.settings.gqHalo !== false;
     // 按档位分桶批量画：一盏一盏画的话，几千个站每帧上万条 arc，拖一下就掉帧。
     // 分桶之后同色只剩一次 fill，站数翻几倍也不怕。
     const buckets = [];
@@ -1863,7 +1867,7 @@
       if (!st) continue;
       const ratio = a[1];
       const pct = Math.pow(Math.max(0, ratio - 1), 0.25) / K;
-      const s = 0.9 + 6.2 * pct;
+      const s = 0.9 + 6.2 * pct * sens;
       const risk = gqRiskOf(s);
       if (risk < 1) continue;
       const x = px(st[2]), y = py(st[1]);
@@ -1875,8 +1879,8 @@
       const b = buckets[risk];
       if (!b || !b.length) continue;
       const c = RISK_RGB[risk] || RISK_RGB[1];
-      // 光晕：震度2 以上才给，弱站不加，免得整片糊成雾
-      if (risk >= 3) {
+      // 光晕：震度2 以上才给，弱站不加，免得整片糊成雾（设置里可关）
+      if (haloOn && risk >= 3) {
         ctx.beginPath();
         for (let k = 0; k < b.length; k += 3) {
           const x = b[k], y = b[k + 1], r = b[k + 2];
@@ -5569,6 +5573,55 @@
     renderObsLpgm();
   }
 
+  // ---------------- GQ 检测详情弹窗（对齐官方客户端面板） ----------------
+  // 官方 GlobalQuake 右上角那块「Earthquake detected」：编号轮播、震级标尺、
+  // 预估震度/质量徽章、台站比、三轴误差、匹配率。数据都在事件自带的
+  // gq_adv（advancedHypocenterData）里，有多起同时检测就 ‹ › 轮播。
+  let gqPopIdx = 0;
+  function gqLiveList() {
+    return (state.eewList || []).filter(e => e && e.kind === 'gq' && e.active && e.lat && e.lon);
+  }
+  function renderGqPop() {
+    const box = $('#gqPanel');
+    if (!box) return;
+    const list = gqLiveList();
+    if (state.settings.gqPop === false || !list.length) { box.hidden = true; return; }
+    if (gqPopIdx >= list.length) gqPopIdx = 0;
+    if (gqPopIdx < 0) gqPopIdx = list.length - 1;
+    const ev = list[gqPopIdx];
+    const a = ev.gq_adv || {};
+    box.hidden = false;
+    box.dataset.uid = ev.uid;
+    $('#gqIdx').textContent = (gqPopIdx + 1) + '/' + list.length;
+    const m = ev.mag || 0;
+    const mc = $('#gqMagChip');
+    mc.textContent = 'M' + m.toFixed(1);
+    mc.style.background = m >= 6.5 ? '#c22d20' : m >= 5.5 ? '#d96412'
+      : m >= 4.5 ? '#c79011' : m >= 3.5 ? '#5f8f1e' : '#2e7fa8';
+    $('#gqPlaceTxt').textContent = ev.place_en || ev.place || '—';
+    $('#gqMagMark').style.left = clamp(m / 9 * 100, 2, 98) + '%';
+    const ic = $('#gqIntChip');
+    const iv = Number(ev.max_intensity_num) || 0;
+    ic.textContent = '预估 ' + (ev.max_intensity && ev.max_intensity !== '?' && ev.max_intensity !== '0'
+      ? '震度 ' + ev.max_intensity : (iv ? iv.toFixed(1) : '—'));
+    ic.style.background = iv >= 4.5 ? 'rgba(217,45,32,.85)' : iv >= 2.5
+      ? 'rgba(199,144,17,.85)' : 'rgba(46,127,168,.85)';
+    $('#gqQualChip').textContent = '质量 ' + (ev.gq_quality || '—');
+    $('#gqLat').textContent = ev.lat.toFixed(4);
+    $('#gqLon').textContent = ev.lon.toFixed(4);
+    $('#gqDepth').textContent = Math.round(ev.depth || 0) + ' km';
+    $('#gqTime').textContent = fmtClock(ev.origin_ts, tzOf(ev));
+    $('#gqRatio').textContent = (a.used != null && a.total != null)
+      ? a.used + '/' + a.total : '—';
+    $('#gqUsed').textContent = a.used != null ? a.used
+      : (a.stations_q != null ? a.stations_q : '—');
+    $('#gqEDepth').textContent = a.err_depth != null ? a.err_depth.toFixed(1) + ' km' : '—';
+    $('#gqENs').textContent = a.err_ns != null ? a.err_ns.toFixed(1) + ' km' : '—';
+    $('#gqEEw').textContent = a.err_ew != null ? a.err_ew.toFixed(1) + ' km' : '—';
+    $('#gqEOr').textContent = a.err_origin != null ? a.err_origin.toFixed(1) + ' s' : '—';
+    $('#gqMatch').textContent = a.pct != null ? a.pct.toFixed(1) + '%' : '—';
+  }
+
   // ---------------- 数据 ----------------
   // 首帧就把「已经在报的事件」标记为已见：打开软件时还挂着的上一次发报
   // 只该显示，不该触发自动录屏。之后新到的事件才参与录制判断。
@@ -5617,6 +5670,7 @@
     try { announceEvent(primaryEvent()); } catch (e) { }
     try { followView(); } catch (e) { }
     try { renderAll(); } catch (e) { }
+    try { renderGqPop(); } catch (e) { }
   }
 
   // ---------------- 视野跟随：有地震飞过去，没地震回中日全景 ----------------
@@ -7221,6 +7275,31 @@
       toast('全球检测 M' + v + ' 以上立即弹卡提醒');
     });
   }
+  // GQ 台站灵敏度 / 亮灯保持：灵敏度乘在着色曲线上（越低越挑、越高越容易亮），
+  // 保持秒数发给服务端（gqStaHold），控制台站亮起后维持多久
+  const gsen = $('#optGqSens');
+  if (gsen) {
+    gsen.value = String(state.settings.gqSens ?? 1);
+    $('#gqSensVal').textContent = Number(state.settings.gqSens ?? 1).toFixed(1) + '\u00d7';
+    gsen.addEventListener('input', e => {
+      const v = Math.max(0.5, Math.min(3, parseFloat(e.target.value) || 1));
+      state.settings.gqSens = v;
+      $('#gqSensVal').textContent = v.toFixed(1) + '\u00d7';
+      LS.set('settings', state.settings);
+    });
+  }
+  const ghold = $('#optGqHold');
+  if (ghold) {
+    ghold.value = String(state.settings.gqHold ?? 300);
+    $('#gqHoldVal').textContent = (state.settings.gqHold ?? 300) + 's';
+    ghold.addEventListener('input', e => {
+      const v = Math.max(60, Math.min(900, parseInt(e.target.value, 10) || 300));
+      state.settings.gqHold = v;
+      $('#gqHoldVal').textContent = v + 's';
+      LS.set('settings', state.settings);
+      toast('台站亮灯保持 ' + v + ' 秒（下一次刷新生效）');
+    });
+  }
 
   // ---- 设置双通道保存 ----
   // WebView2 曾开隐私模式（旧版），localStorage 关窗即清——设置全丢。
@@ -7229,7 +7308,8 @@
   const SET_CTRLS = [['#optSound', 'sound'], ['#optSpeech', 'speech'], ['#optVoice', 'voice'],
     ['#optHuman', 'human'], ['#optStHuman', 'stHuman'], ['#optStVoice', 'stVoice'],
     ['#optStAfterFinal', 'stAfterFinal'], ['#optAutoZoom', 'autoZoom'],
-    ['#optNotify', 'notify'], ['#optFollow', 'follow'], ['#optQuiet', 'quiet']];
+    ['#optNotify', 'notify'], ['#optFollow', 'follow'], ['#optQuiet', 'quiet'],
+    ['#optGqPop', 'gqPop'], ['#optGqHalo', 'gqHalo']];
   function syncSettingsUI() {
     for (const [id, key] of SET_CTRLS) { const el = $(id); if (el) el.checked = !!state.settings[key]; }
     const dc = $('#optDecay');
@@ -7242,6 +7322,18 @@
     if (gmEl) gmEl.value = String(state.settings.gqMag ?? 3);
     const gaEl = $('#optGqAlert');
     if (gaEl) gaEl.value = String(state.settings.gqAlert ?? 4.5);
+    const gsEl = $('#optGqSens');
+    if (gsEl) {
+      gsEl.value = String(state.settings.gqSens ?? 1);
+      const gv = $('#gqSensVal');
+      if (gv) gv.textContent = Number(state.settings.gqSens ?? 1).toFixed(1) + '\u00d7';
+    }
+    const ghEl = $('#optGqHold');
+    if (ghEl) {
+      ghEl.value = String(state.settings.gqHold ?? 300);
+      const hv = $('#gqHoldVal');
+      if (hv) hv.textContent = (state.settings.gqHold ?? 300) + 's';
+    }
     const wnEl = $('#optWaveN');
     if (wnEl) wnEl.value = String(state.settings.waveN ?? 10);
     try { syncRecUI(); } catch (e) { }
@@ -7890,6 +7982,27 @@
     window.addEventListener('resize', placeSrcPop);
     document.addEventListener('keydown', e => { if (e.key === 'Escape' && !srcPop.hidden) closeSrcPop(); });
   }
+  // GQ 检测详情弹窗：‹ › 轮播多起事件；点 × 是关掉开关（设置里可重开）；
+  // 点面板其它位置 = 把镜头切到那起地震。
+  $('#gqPrev').addEventListener('click', () => { gqPopIdx--; renderGqPop(); });
+  $('#gqNext').addEventListener('click', () => { gqPopIdx++; renderGqPop(); });
+  $('#gqHide').addEventListener('click', () => {
+    state.settings.gqPop = false;
+    LS.set('settings', state.settings);
+    $('#gqPanel').hidden = true;
+    toast('检测详情弹窗已关（设置 → 全球检测 里可重开）');
+  });
+  $('#gqPanel').addEventListener('click', e => {
+    if (e.target.closest('button')) return;
+    const ev = gqLiveList().find(x => x.uid === e.currentTarget.dataset.uid);
+    if (ev) {
+      state.focusUid = ev.uid;
+      state.historyEvent = null;
+      focusOnEvent(ev, true);
+      renderAll();
+    }
+  });
+
   $('#heroClose').addEventListener('click', () => {
     if (state.historyEvent) {
       state.historyEvent = null;

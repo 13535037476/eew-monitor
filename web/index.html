@@ -6,8 +6,8 @@
 <title>震线 EEW · 中日地震预警</title>
 <script>/* 首帧前定主题，避免启动时先闪一下深色 */
 try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
-<link rel="stylesheet" href="style.css?v=243">
-<link rel="stylesheet" href="ui.css?v=12">
+<link rel="stylesheet" href="style.css?v=244">
+<link rel="stylesheet" href="ui.css?v=13">
 </head>
 <body>
 
@@ -168,6 +168,42 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
       <em id="lmNetPlace">连接中</em>
     </div>
   </div>
+
+  <!-- 全球检测详情弹窗：对齐官方 GlobalQuake 客户端的「Earthquake detected」面板。
+       多起同时检测时用 ‹ › 轮播；数据来自 advancedHypocenterData（台站比/误差/匹配率）。 -->
+  <section class="gqpop" id="gqPanel" hidden>
+    <div class="gqpop-hd">
+      <b>检测到地震</b>
+      <span class="gqpop-nav">
+        <button type="button" id="gqPrev" title="上一场">‹</button>
+        <i id="gqIdx">1/1</i>
+        <button type="button" id="gqNext" title="下一场">›</button>
+      </span>
+      <button type="button" class="gqpop-x" id="gqHide" title="不再显示（设置里可重开）">×</button>
+    </div>
+    <div class="gqpop-title">
+      <span class="gqpop-mag" id="gqMagChip">M—</span>
+      <span class="gqpop-place" id="gqPlaceTxt">—</span>
+    </div>
+    <div class="gqpop-bar" title="震级标尺"><i id="gqMagMark"></i></div>
+    <div class="gqpop-chips">
+      <span class="gqchip2 int" id="gqIntChip">预估 —</span>
+      <span class="gqchip2 q" id="gqQualChip">质量 —</span>
+    </div>
+    <div class="gqpop-grid">
+      <span>纬度</span><b class="mono" id="gqLat">—</b>
+      <span>经度</span><b class="mono" id="gqLon">—</b>
+      <span>深度</span><b class="mono" id="gqDepth">—</b>
+      <span>发震时刻</span><b class="mono" id="gqTime">—</b>
+      <span>台站比</span><b class="mono" id="gqRatio">—</b>
+      <span>采用台站</span><b class="mono" id="gqUsed">—</b>
+      <span>深度误差</span><b class="mono" id="gqEDepth">—</b>
+      <span>N-S 误差</span><b class="mono" id="gqENs">—</b>
+      <span>E-W 误差</span><b class="mono" id="gqEEw">—</b>
+      <span>发震误差</span><b class="mono" id="gqEOr">—</b>
+      <span>匹配率</span><b class="mono" id="gqMatch">—</b>
+    </div>
+  </section>
 
   <div class="tools">
     <button data-act="zin" title="放大" aria-label="放大">
@@ -343,6 +379,25 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
           全球检测（GQ）没有本地震度概念，按「弹窗震级」单独判定：达到就弹事件卡 + 响铃 + 桌面通知，
           不受关注点远近影响；列表最小震级只影响「最近地震」里显示多少。
           桌面通知需要浏览器授权，窗口最小化时也能看到。</p>
+      </div>
+
+      <div class="sec">
+        <h3>全球检测（GQ）</h3>
+        <div class="row between"><label>检测详情弹窗</label><input type="checkbox" id="optGqPop" class="switch"></div>
+        <div class="row between"><label>台站光晕（强站外圈）</label><input type="checkbox" id="optGqHalo" class="switch"></div>
+        <div class="row">
+          <label style="flex:none;width:76px">台站灵敏度</label>
+          <input type="range" id="optGqSens" min="0.5" max="3" step="0.1" style="flex:1;min-width:0">
+          <span id="gqSensVal" class="mono" style="flex:none;width:44px;text-align:right">1.0×</span>
+        </div>
+        <div class="row">
+          <label style="flex:none;width:76px">亮灯保持</label>
+          <input type="range" id="optGqHold" min="60" max="900" step="30" style="flex:1;min-width:0">
+          <span id="gqHoldVal" class="mono" style="flex:none;width:56px;text-align:right">300s</span>
+        </div>
+        <p class="hint">灵敏度往右拉＝更小的晃动也让台站亮起来（官方客户端那种满屏反应）；
+          往左拉＝只有明显摇晃才亮。亮灯保持是台站亮起后维持多少秒——
+          官方是整个事件期间都保持，默认 300 秒，想更接近官方就往右拉满。</p>
       </div>
 
       <div class="sec">
@@ -809,6 +864,6 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
 <script src="geo.js?v=207"></script>
 <script src="geo_jp.js?v=176"></script>
 <script src="geo_world.js?v=207"></script>
-<script src="app.js?v=308"></script>
+<script src="app.js?v=309"></script>
 </body>
 </html>

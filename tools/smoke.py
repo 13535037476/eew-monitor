@@ -96,6 +96,9 @@ def main():
         check("前端有 srcsw / kmoniTop", lambda _o: "srcsw" in js and "kmoniTop" in js, o)
         check("自定义封面入口", lambda _o: "biliCoverFile" in html, o)
         check("启动不弹旧事件（种子逻辑）", lambda _o: "alertSeeded" in js, o)
+        check("GQ 检测详情弹窗", lambda _o: "gqPanel" in html and "renderGqPop" in js, o)
+        check("GQ 灵敏度/保持设置", lambda _o: "optGqSens" in html and
+              "gqSens" in js and "gqStaHold" in js, o)
     finally:
         srv.terminate()
     print("\n%d 通过 / %d 失败" % (_ok, _fail))

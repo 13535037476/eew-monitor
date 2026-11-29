@@ -962,3 +962,79 @@ html.light #updNote.warn{color:#a3730f}
   margin: 6px 0 2px; font-size: 11px; line-height: 1.55;
   color: rgba(168, 186, 204, .92); font-variant-numeric: tabular-nums;
 }
+
+
+/* GQ 检测详情弹窗：对齐官方 GlobalQuake 的「Earthquake detected」面板。
+   右上角、实时震度条下方；深蓝底、白字、数据网格。 */
+.gqpop {
+  position: fixed; right: 20px; top: 264px; z-index: 23; width: 258px;
+  padding: 10px 12px 11px; border-radius: 13px;
+  background: linear-gradient(180deg, rgba(17, 28, 46, .94), rgba(10, 17, 30, .95));
+  border: 1px solid rgba(74, 163, 255, .28);
+  box-shadow: 0 14px 44px rgba(0, 0, 0, .5), inset 0 1px 0 rgba(255, 255, 255, .05);
+  backdrop-filter: blur(18px) saturate(140%);
+  cursor: pointer; user-select: none;
+}
+.gqpop[hidden] { display: none; }
+.gqpop-hd {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 12px; font-weight: 700; letter-spacing: .06em; color: #9fc4ea;
+  margin-bottom: 7px;
+}
+.gqpop-nav { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
+.gqpop-nav button {
+  width: 20px; height: 20px; padding: 0; border: 1px solid rgba(74, 163, 255, .3);
+  border-radius: 6px; background: rgba(74, 163, 255, .1); color: #9fc4ea;
+  font-size: 13px; line-height: 1; cursor: pointer;
+}
+.gqpop-nav button:hover { background: rgba(74, 163, 255, .22); }
+.gqpop-nav i { font-style: normal; font-size: 11px; color: #cfe2f5; min-width: 26px; text-align: center; }
+.gqpop-x {
+  width: 20px; height: 20px; padding: 0; border: none; border-radius: 6px;
+  background: transparent; color: rgba(159, 196, 234, .7); font-size: 14px;
+  line-height: 1; cursor: pointer; margin-left: 2px;
+}
+.gqpop-x:hover { color: #fff; background: rgba(255, 255, 255, .1); }
+.gqpop-title { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+.gqpop-mag {
+  flex: none; padding: 3px 9px; border-radius: 8px;
+  font: 800 15px/1.2 var(--mono); color: #fff; background: #2e7fa8;
+}
+.gqpop-place {
+  font-size: 12px; font-weight: 600; color: #eaf2fb; line-height: 1.3;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.gqpop-bar {
+  position: relative; height: 8px; border-radius: 4px; margin: 2px 0 8px;
+  background: linear-gradient(90deg, #2e7fa8 0%, #5f8f1e 30%, #c79011 55%, #d96412 75%, #c22d20 100%);
+}
+.gqpop-bar i {
+  position: absolute; top: -3px; width: 3px; height: 14px; border-radius: 2px;
+  background: #fff; transform: translateX(-50%);
+  box-shadow: 0 0 0 1.5px rgba(10, 17, 30, .9);
+}
+.gqpop-chips { display: flex; gap: 6px; margin-bottom: 8px; }
+.gqchip2 {
+  flex: none; padding: 3px 8px; border-radius: 7px;
+  font-size: 11px; font-weight: 700; color: #fff; background: rgba(46, 127, 168, .85);
+}
+.gqchip2.q { background: rgba(255, 255, 255, .12); color: #cfe2f5; font-weight: 600; }
+.gqpop-grid {
+  display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 3px 8px;
+  font-size: 11px;
+}
+.gqpop-grid span { color: rgba(140, 165, 192, .85); }
+.gqpop-grid b { color: #eaf2fb; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+.gqpop-grid b.mono { font-family: var(--mono); font-weight: 500; }
+html.light .gqpop {
+  background: rgba(240, 246, 253, .96); border-color: rgba(24, 95, 165, .3);
+  box-shadow: 0 12px 36px rgba(30, 50, 80, .18);
+}
+html.light .gqpop-hd { color: #185fa5; }
+html.light .gqpop-nav button { border-color: rgba(24, 95, 165, .35); background: rgba(24, 95, 165, .08); color: #185fa5; }
+html.light .gqpop-nav i { color: #2c4a68; }
+html.light .gqpop-x { color: rgba(44, 74, 104, .7); }
+html.light .gqpop-place { color: #1d3448; }
+html.light .gqchip2.q { background: rgba(24, 95, 165, .12); color: #185fa5; }
+html.light .gqpop-grid span { color: #6f6758; }
+html.light .gqpop-grid b { color: #23201a; }

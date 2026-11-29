@@ -603,13 +603,15 @@ class GQClient:
         with self.lock:
             return len(self.stations)
 
-    def active_intensities(self, max_age=90.0, min_val=1.05, cap=6000):
+    def active_intensities(self, max_age=300.0, min_val=1.0, cap=8000):
         """最近有观测的测站 [[index, 振幅比], ...]（给前端按 GQ 官方公式着色）
 
-        min_val 别再卡 3.0：噪声底之上 1.05 倍就算「有动静」，交给前端按
-        0.9+6.2*pct 的宽曲线判档，微动也亮一个蓝点，不然日本那些中小振幅台站
-        永远进不了列表，看上去像整片没观测。cap 提到 6000：全球在线台站上万，
-        卡 3000 会把「数值小但确实在报」的那一半直接砍掉。
+        对齐官方客户端的观感：GQ 桌面版里台站亮起后在整个事件期间都保持着
+        （StationsIntensityPacket 的 maxRatio 本身就是「本次连接以来的最大值」，
+        服务器不清，客户端就一直画）。以前这里 90 秒就扔、还要 ratio≥1.05，
+        波前还没扫完一半台站就熄了——看起来就是「人家满屏亮、我们只有几个点」。
+        现在 300 秒窗口（设置 gqStaHold 可调 60~900）、1.0 倍噪声底即算「有动静」，
+        cap 8000：全球在线台站上万，别把「数值小但确实在报」的那一半砍掉。
         """
         now = time.time()
         out = []
@@ -1106,8 +1108,13 @@ def stations_count():
     return CLIENT.stations_count()
 
 
-def active_intensities():
-    return CLIENT.active_intensities()
+def active_intensities(max_age=None, min_val=None):
+    kw = {}
+    if max_age is not None:
+        kw["max_age"] = max_age
+    if min_val is not None:
+        kw["min_val"] = min_val
+    return CLIENT.active_intensities(**kw)
 
 
 if __name__ == "__main__":
