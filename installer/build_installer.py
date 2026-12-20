@@ -119,9 +119,12 @@ def main():
     with open(dst, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
+    # GitHub 会清洗上传资产名里的中文（震线EEW-Setup-1.41.0.exe → EEW-Setup-1.41.0.exe），
+    # 下载地址必须用清洗后的 ASCII 名，否则 update.json 指向 404，客户端永远更新不了。
+    rel_name = "EEW-Setup-%s.exe" % ver
     upd = {
         "version": ver,
-        "url": "https://github.com/13535037476/eew-monitor/releases/latest/download/" + name + ".exe",
+        "url": "https://github.com/13535037476/eew-monitor/releases/latest/download/" + rel_name,
         "size": os.path.getsize(dst),
         "sha256": h.hexdigest(),
         "notes": meta["notes"],
