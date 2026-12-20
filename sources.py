@@ -82,7 +82,9 @@ SOURCES = [
         "url": "https://www.jma.go.jp/bosai/quake/data/list.json",
         "provider": "JMA",
     },
-    # 气象厅 津波予報（官方报文，P2PQuake 中继；30s 一拉，限流 10 次/分）
+    # 气象厅 津波予報：直读气象厅官方 bosai JSON（和震度速报同一套接口）。
+    # 以前走 P2PQuake 中继，2026-07 之后就不再转发津波报文，导致软件一直显示
+    # 几个月前的旧数据；官方源没有这个问题。
     # 气象厅长周期地震动观测（HTML+CSV，Shift_JIS；每隔 2 分钟看一次新地震）
     {
         "id": "lpgm", "country": "JP", "kind": "lpgm", "poll": 120, "fetch": "lpgm",
@@ -93,10 +95,11 @@ SOURCES = [
     },
     {
         "id": "jma_tsunami", "country": "JP", "kind": "tsunami", "poll": 30,
+        "fetch": "tsunami",
         "name": "気象庁 津波警報・注意報",
         "name_zh": "日本气象厅 海啸警报·注意报",
-        "url": "https://api.p2pquake.net/v2/jma/tsunami?limit=5",
-        "provider": "P2PQuake",
+        "url": "https://www.jma.go.jp/bosai/tsunami/data/list.json",
+        "provider": "JMA",
     },
     {
         "id": "jma_cat", "country": "JP", "kind": "catalog", "poll": 20,
@@ -1365,11 +1368,220 @@ def sokuho_fetch():
     }
 
 
+# ---------------- 气象厅 津波予報（官方 JSON） ----------------
+# 和震度速报同源：bosai 列表 list.json → 取最新一条 → 详情 JSON。
+# 以前走 P2PQuake 中继(api.p2pquake.net/v2/jma/tsunami)，2026-07 之后
+# 不再转发津波报文，软件一直攥着几个月前的旧解除报，永远弹不出海啸横幅。
+JMA_TSUNAMI_BASE = "https://www.jma.go.jp/bosai/tsunami/data"
+
+# JMA 津波警報等コード（Category/Kind/Code）→ 内部等级；Name 优先，Code 兜底。
+_TSU_CODE = {
+    "30": "MajorWarning", "31": "MajorWarning",
+    "20": "Warning", "21": "Warning",
+    "10": "Watch",
+    "71": "Unknown", "72": "Unknown", "80": "Unknown",
+}
+
+
+def _tsu_grade(kind):
+    k = kind or {}
+    name = str(k.get("Name") or "")
+    if "大津波警報" in name:
+        return "MajorWarning"
+    if "津波警報" in name:
+        return "Warning"
+    if "津波注意報" in name:
+        return "Watch"
+    return _TSU_CODE.get(str(k.get("Code") or ""), "Unknown")
+
+
+def _tsu_height(v):
+    s = str(v or "").strip()
+    if not s:
+        return {"text": "", "value": None}
+    m = re.search(r"[\d.]+", s)
+    val = to_float(m.group(0)) if m else None
+    if "m" in s or "メートル" in s or "未満" in s:
+        text = s
+    elif s.startswith("<"):
+        text = s + "m"
+    else:
+        text = s + "m"
+    return {"text": text, "value": val}
+
+
+_ZH_TSU_PHRASES = [
+    ("津波予報（若干の海面変動）を発表しました。", "已发布海啸预报（轻微海面变化）。"),
+    ("津波注意報を発表しました。", "已发布海啸注意报。"),
+    ("津波警報を発表しました。", "已发布海啸警报。"),
+    ("大津波警報を発表しました。", "已发布大海啸警报。"),
+    ("津波警報・注意報・予報を解除しました。", "已解除海啸警报、注意报和预报。"),
+    ("津波警報・注意報・予報を発表しました。", "已发布海啸警报、注意报或预报。"),
+    ("若干の海面変動が予想されますが、被害の心配はありません。",
+     "预计会出现轻微海面变化，但无需担心受灾。"),
+    ("若干の海面変動が予想されます", "预计会出现轻微海面变化"),
+    ("被害の心配はありません", "无需担心受灾"),
+]
+
+_ZH_TSU_REPL = [
+    ("大津波", "大海啸"), ("津波", "海啸"),
+    ("注意報", "注意报"), ("警報", "警报"), ("予報", "预报"),
+    ("若干の海面変動", "轻微海面变化"), ("発表", "发布"), ("解除", "解除"),
+    ("予想されます", "预计会出现"), ("到達中", "正在到达"), ("到達", "到达"),
+    ("推測", "推测"), ("半日程度", "半天左右"), ("継続", "持续"),
+    ("可能性が高い", "可能性较大"), ("考えられます", "预计"), ("今後", "今后"),
+    ("沿岸", "沿岸"), ("地方", "地方"),
+    ("青森県", "青森县"), ("岩手県", "岩手县"), ("宮城県", "宫城县"),
+    ("福島県", "福岛县"), ("茨城県", "茨城县"), ("千葉県", "千叶县"),
+    ("神奈川県", "神奈川县"), ("静岡県", "静冈县"), ("愛知県", "爱知县"),
+    ("三重県", "三重县"), ("和歌山県", "和歌山县"), ("徳島県", "德岛县"),
+    ("高知県", "高知县"), ("福岡県", "福冈县"), ("佐賀県", "佐贺县"),
+    ("長崎県", "长崎县"), ("熊本県", "熊本县"), ("大分県", "大分县"),
+    ("宮崎県", "宫崎县"), ("鹿児島県", "鹿儿岛县"), ("沖縄県", "冲绳县"),
+    ("東京都", "东京都"), ("大阪府", "大阪府"), ("北海道", "北海道"),
+    ("東", "东"), ("西", "西"), ("南部", "南部"), ("北部", "北部"),
+    ("中部", "中部"), ("県", "县"),
+    ("島", "岛"), ("諸島", "诸岛"), ("半島", "半岛"), ("沖", "冲"),
+    ("オホーツク海沿岸", "鄂霍次克海沿岸"),
+    ("日本海沿岸", "日本海沿岸"), ("太平洋沿岸", "太平洋沿岸"),
+    ("内浦湾", "内浦湾"), ("津軽海峡", "津轻海峡"), ("三陸沿岸", "三陆沿岸"),
+    ("小笠原諸島", "小笠原诸岛"), ("伊豆諸島", "伊豆诸岛"),
+    ("大東島地方", "大东岛地方"), ("宮古島・八重山地方", "宫古岛·八重山地方"),
+]
+
+
+def zh_tsunami_text(s):
+    """气象厅津波报文/预报区名的轻量中文翻译（保留日文原名另行展示）。"""
+    s = str(s or "")
+    for a, b in _ZH_TSU_PHRASES:
+        if a in s:
+            s = s.replace(a, b)
+    # 特殊短语已经整体替换过，下面再做通用词和地名的逐词转换
+    for a, b in _ZH_TSU_REPL:
+        if a in s:
+            s = s.replace(a, b)
+    return s
+
+
+def tsunami_fetch():
+    """直读气象厅官方津波予報，返回和 norm_tsunami 同构的 dict。"""
+    import json as _json
+    try:
+        lst = _json.loads(_http_bytes(JMA_TSUNAMI_BASE + "/list.json", timeout=20).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(lst, list) or not lst:
+        # 官方列表为空时显式清掉旧横幅/岸线，避免上一次海啸一直挂在状态里。
+        return {"id": "", "issued_ts": 0, "cancelled": True, "areas": [],
+                "source": "気象庁", "raw_time": ""}
+    it = max(lst, key=lambda x: str(x.get("rdt") or "") if isinstance(x, dict) else "")
+    if not isinstance(it, dict):
+        return None
+    rdt = it.get("rdt") or ""
+    try:
+        issue_ts = datetime.datetime.fromisoformat(rdt).timestamp()
+    except Exception:
+        issue_ts = time.time()
+    cancelled = ("解除" in str(it.get("ift") or "")) or ("解除" in str(it.get("ttl") or ""))
+    detail = None
+    if it.get("json"):
+        try:
+            detail = _json.loads(_http_bytes(
+                "%s/%s" % (JMA_TSUNAMI_BASE, it["json"]), timeout=20).decode("utf-8"))
+        except Exception:
+            detail = None
+    head = (detail or {}).get("Head") or {}
+    if ("解除" in str(head.get("InfoType") or "") or
+            "解除" in str((head.get("Headline") or {}).get("Text") or "")):
+        cancelled = True
+    fc = ((((detail or {}).get("Body") or {}).get("Tsunami") or {}).get("Forecast") or {})
+    items = fc.get("Item") or []
+    if isinstance(items, dict):
+        items = [items]
+    areas = []
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        area = a.get("Area") or {}
+        kind = (a.get("Category") or {}).get("Kind") or {}
+        grade = _tsu_grade(kind)
+        fh = a.get("FirstHeight") or {}
+        mh = a.get("MaxHeight") or {}
+        cond = str(fh.get("Condition") or "")
+        nm = area.get("Name") or ""
+        areas.append({
+            "grade": grade,
+            "label": TSU_GRADE.get(grade, "津波予報"),
+            "code": str(area.get("Code") or ""),
+            "name": nm,
+            "name_zh": zh_tsunami_text(nm),
+            "immediate": "到達" in cond,
+            "first": {"time": fh.get("ArrivalTime") or "", "cond": cond},
+            "max": _tsu_height(mh.get("TsunamiHeight")),
+        })
+    if cancelled:
+        areas = []
+    # 有效期以气象厅报文的 ValidDateTime 为准（不再写死 12 小时）；缺失才退回 12h。
+    valid_ts = None
+    vdt = str(head.get("ValidDateTime") or "")
+    if vdt:
+        try:
+            valid_ts = datetime.datetime.fromisoformat(vdt).timestamp()
+        except Exception:
+            valid_ts = None
+    if valid_ts is None:
+        valid_ts = issue_ts + 12 * 3600
+    body = (detail or {}).get("Body") or {}
+    body_text = str(body.get("Text") or "")
+    comments = ((body.get("Comments") or {}).get("WarningComment") or "")
+    if isinstance(comments, list):
+        comments = " ".join(str(c.get("Text") or "") for c in comments if isinstance(c, dict))
+    elif isinstance(comments, dict):
+        comments = str(comments.get("Text") or "")
+    else:
+        comments = str(comments or "")
+    json_name = str(it.get("json") or "")
+    official_url = ("https://www.jma.go.jp/bosai/tsunami/data/" + json_name) if json_name else ""
+    eq = (detail or {}).get("Body", {}).get("Earthquake") or []
+    eq = eq[0] if isinstance(eq, list) and eq else (eq if isinstance(eq, dict) else {})
+    hypo = (eq.get("Hypocenter") or {}).get("Area") or {}
+    lat = lon = dep = None
+    coord = str(hypo.get("Coordinate") or "")
+    cm = re.match(r"^([+-]?\d+(?:\.\d+)?)([+-]?\d+(?:\.\d+)?)([+-]?\d+(?:\.\d+)?)?", coord)
+    if cm:
+        lat, lon = float(cm.group(1)), float(cm.group(2))
+        if cm.group(3):
+            dep = abs(float(cm.group(3))) / 1000.0
+    return {
+        "id": str(it.get("eid") or it.get("ctt") or ""),
+        "issued_ts": issue_ts,
+        "cancelled": cancelled,
+        "areas": areas,
+        "source": "気象庁",
+        "raw_time": rdt,
+        "headline": (head.get("Headline") or {}).get("Text") or "",
+        "headline_zh": zh_tsunami_text((head.get("Headline") or {}).get("Text") or ""),
+        "text": body_text,
+        "text_zh": zh_tsunami_text(body_text),
+        "comment": comments,
+        "comment_zh": zh_tsunami_text(comments),
+        "valid_ts": valid_ts,
+        "official_url": official_url,
+        "place": hypo.get("Name") or it.get("anm") or "",
+        "mag": to_float(eq.get("Magnitude")),
+        "lat": lat, "lon": lon, "depth": dep,
+    }
+
+
 def apply_of(source_id, payload):
     """非事件型数据源（观测、海啸等）的归一化入口"""
     if source_id == "jma_obs":
         return norm_jma_obs(payload)
     if source_id == "jma_tsunami":
+        # 官方 bosai 源返回的已是归一化结构，直接透传；
+        # 老 P2PQuake 中继列表才需要 norm_tsunami 转换。
+        if isinstance(payload, dict) and "issued_ts" in payload:
+            return payload
         return norm_tsunami(payload)
     if source_id == "lpgm":
         return payload
@@ -1390,6 +1602,76 @@ def catalog_of(source_id, payload):
 
 def now_ts():
     return time.time()
+
+
+def payload_ts(source_id, payload):
+    """尽力从源返回里取「报文时间」，给数据源健康面板显示最近收到的报文。"""
+    if not payload:
+        return 0
+    country = ""
+    for s in SOURCES:
+        if s.get("id") == source_id:
+            country = s.get("country") or ""
+            break
+    tzh = 9 if country == "JP" else (8 if country in ("CN", "TW") else 0)
+    tz = datetime.timezone(datetime.timedelta(hours=tzh))
+
+    def _num(v):
+        try:
+            return float(v) if isinstance(v, (int, float)) else 0.0
+        except Exception:
+            return 0.0
+
+    def _one(v):
+        n = _num(v)
+        if n > 1000000000:
+            return n
+        if isinstance(v, str):
+            s = v.strip().replace("/", "-").replace("T", " ")
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    return datetime.datetime.strptime(s[:26], fmt).replace(tzinfo=tz).timestamp()
+                except ValueError:
+                    continue
+            try:
+                return datetime.datetime.fromisoformat(s).timestamp()
+            except ValueError:
+                return 0.0
+        return 0.0
+
+    KEYS = ("AnnouncedTime", "ReportTime", "reportTime", "time_full",
+            "issued_ts", "report_ts", "origin_ts", "updated", "created_at", "timestamp", "time")
+
+    def _scan(obj, depth=0):
+        best = 0.0
+        if depth > 3:
+            return 0.0
+        if isinstance(obj, dict):
+            for k in KEYS:
+                if k in obj:
+                    v = _one(obj.get(k))
+                    if v > best:
+                        best = v
+            if best:
+                return best
+            for v in list(obj.values())[:40]:
+                if isinstance(v, (dict, list)):
+                    v2 = _scan(v, depth + 1)
+                    if v2 > best:
+                        best = v2
+            return best
+        if isinstance(obj, list):
+            for v in obj[:30]:
+                if isinstance(v, (dict, list)):
+                    v2 = _scan(v, depth + 1)
+                    if v2 > best:
+                        best = v2
+            return best
+        return 0.0
+
+    return _scan(payload)
 
 
 def is_active(e, now=None, max_age=900):

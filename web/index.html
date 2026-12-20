@@ -6,8 +6,8 @@
 <title>震线 EEW · 中日地震预警</title>
 <script>/* 首帧前定主题，避免启动时先闪一下深色 */
 try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
-<link rel="stylesheet" href="style.css?v=244">
-<link rel="stylesheet" href="ui.css?v=13">
+<link rel="stylesheet" href="style.css?v=251">
+<link rel="stylesheet" href="ui.css?v=15">
 </head>
 <body>
 
@@ -35,6 +35,8 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
     <div class="clock"><b id="clockBJ">--:--:--</b><i>北京</i></div>
     <div class="clock"><b id="clockJP">--:--:--</b><i>東京</i></div>
     <div class="hud-btns">
+      <button class="pill" id="btnGame" title="猜震源游戏：看不见波、只看测站反应，猜震中/震级/深度">🎯 猜震源</button>
+      <button class="pill" id="btnRecQuick" title="一键开关自动录屏：地震达标时自动录一段（熄屏也能录）">录制</button>
       <button class="pill" id="btnHistory">历史</button>
       <button class="pill" id="btnStats">统计</button>
       <button class="icon" id="btnTheme" title="切到浅色 (T)">
@@ -63,6 +65,7 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
   <b id="tsuAlertTitle">津波警報</b>
   <span id="tsuAlertBody"></span>
   <em id="tsuAlertTime"></em>
+  <button type="button" class="tsu-alert-x" id="tsuAlertExit" hidden title="退出海啸回看">×</button>
 </div>
 
 <main class="stage">
@@ -88,6 +91,7 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
       <div class="hm-chips">
         <span class="estchip" id="heroEst" hidden title=""><i>估算</i><b id="heroEstVal">—</b></span>
         <span class="pschip" id="heroPS" hidden title="">震中<b id="heroPSv">—</b></span>
+        <span class="pschip" id="heroFuse" hidden title=""><i>推定</i><b id="heroFuseVal">—</b></span>
       </div>
     </div>
     <div class="hero-adv" id="heroAdv" hidden></div>
@@ -258,11 +262,22 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
     <div class="tsun-hd">
       <span class="tsun-badge">海啸</span>
       <span class="tsun-sub" id="tsunSub">模拟传播</span>
+      <button type="button" class="tsun-x" id="tsuReplayExit" hidden title="退出海啸回看">×</button>
     </div>
     <div class="tsun-main">
       <i>波前波高</i>
       <b id="tsunH">—</b><span class="tsun-unit">m</span>
       <em id="tsunNow">—</em>
+    </div>
+    <div class="tsun-official" id="tsunOfficial" hidden>
+      <div class="tsun-headline" id="tsunHeadlineJp"></div>
+      <div class="tsun-headline-zh" id="tsunHeadlineZh"></div>
+      <div class="tsun-valid" id="tsunValid"></div>
+      <div class="tsun-comment" id="tsunComment"></div>
+      <div class="tsun-comment-zh" id="tsunCommentZh"></div>
+      <div class="tsun-text" id="tsunText"></div>
+      <div class="tsun-text-zh" id="tsunTextZh"></div>
+      <a class="tsun-link" id="tsunLink" target="_blank" rel="noopener">JMA 官方报文 ↗</a>
     </div>
     <div class="tsun-list" id="tsunList"></div>
     <div class="tsun-scale" id="tsunScale"></div>
@@ -278,6 +293,44 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
 
   <div class="tip" id="tip"></div>
   <div class="toast" id="toast"></div>
+
+  <!-- 猜震源游戏面板：看不见 P/S 波，只看测站逐个亮起来，猜震中/震级/深度 -->
+  <section class="gamepanel" id="gamePanel" hidden>
+    <div class="gp-hd">
+      <b>🎯 猜震源</b>
+      <button class="gp-x" id="gpClose" title="收起">×</button>
+    </div>
+    <div class="gp-body">
+      <p class="gp-intro">一场看不见的地震：没有波前、没有震中标记，只有测站先后晃起来。凭反应猜它的位置、震级和深度。</p>
+      <button type="button" class="gp-hero-start" id="gpStartBig">▶ 开始猜震源</button>
+      <div class="gp-new" id="gpNewWrap">
+        <label>区域</label>
+        <select id="gpCountry" class="select">
+          <option value="JP">日本</option>
+          <option value="TW">中国台湾</option>
+        </select>
+        <button type="button" class="gp-btn primary" id="gpStart">▶ 开始</button>
+      </div>
+      <div class="gp-play" id="gpPlay" hidden>
+        <div class="gp-stat">已报到测站 <b id="gpSeen">0</b> · <span id="gpPhase">等待中…</span></div>
+        <div class="gp-pick">
+          <label>震中（点地图选取）</label>
+          <div class="gp-coord" id="gpPickCoord">未选择</div>
+          <button type="button" class="gp-btn" id="gpPickBtn">在地图上点选震中</button>
+        </div>
+        <div class="gp-inputs">
+          <label>震级 M <input id="gpMag" class="gp-input" type="number" step="0.1" min="1" max="10" value="6.5"></label>
+          <label>深度 km <input id="gpDepth" class="gp-input" type="number" step="1" min="0" max="700" value="20"></label>
+        </div>
+        <button type="button" class="gp-btn primary wide" id="gpSubmit">提交答案</button>
+      </div>
+      <div class="gp-result" id="gpResult" hidden></div>
+      <div class="gp-actions" id="gpActions" hidden>
+        <button type="button" class="gp-btn" id="gpAgain">再来一局</button>
+        <button type="button" class="gp-btn ghost" id="gpClear">结束</button>
+      </div>
+    </div>
+  </section>
 </main>
 
 <section class="sheet" id="sheet" hidden>
@@ -285,11 +338,15 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
   <div class="sheet-panel">
     <div class="sheet-grip"></div>
     <div class="sheet-hd">
-      <b>历史地震</b>
+      <b id="histTitle">历史地震</b>
       <span class="hint" id="histHint">—</span>
       <button class="icon" id="sheetClose" title="关闭">×</button>
     </div>
-    <div class="sheet-filters">
+    <div class="sheet-tabs" id="histTabs">
+      <button type="button" data-htab="eq" class="on">地震</button>
+      <button type="button" data-htab="tsu">海啸</button>
+    </div>
+    <div class="sheet-filters" id="histFilters">
       <div class="seg" id="histDays">
         <button data-days="1">24 小时</button>
         <button data-days="7">7 天</button>
@@ -306,6 +363,7 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
       </select>
     </div>
     <div class="sheet-list" id="histList"></div>
+    <div class="sheet-list" id="tsuHistList" hidden></div>
   </div>
 </section>
 
@@ -385,6 +443,8 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
         <h3>全球检测（GQ）</h3>
         <div class="row between"><label>检测详情弹窗</label><input type="checkbox" id="optGqPop" class="switch"></div>
         <div class="row between"><label>台站光晕（强站外圈）</label><input type="checkbox" id="optGqHalo" class="switch"></div>
+        <div class="row between"><label>全球震源参与推定</label><input type="checkbox" id="optGqOrigin" class="switch"></div>
+        <p class="hint" style="margin:-2px 0 6px">开启时 GlobalQuake 的震源会和气象厅/台网/CapQuake 的震源一起参与「震源推定整合」，多源一致时更稳、离散大时误差会如实变大；关掉就只用官方速报源。</p>
         <div class="row">
           <label style="flex:none;width:76px">台站灵敏度</label>
           <input type="range" id="optGqSens" min="0.5" max="3" step="0.1" style="flex:1;min-width:0">
@@ -455,7 +515,8 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
 
       <div class="sec">
         <h3>数据源</h3>
-        <p class="hint">按延迟升序排列，标「主」的是当前同类里延迟最低的一个（每 10 秒重算）。
+        <p class="hint">按延迟升序排列，标「主」的是当前同类主源（每 10 秒重算）；「设为主」可手动指定，
+          手动主源旁会出现「自动」按钮。状态里显示延迟、最近报文时间与最近错误。
           每个源右边有开关，关掉就不再抓数据（重开立刻恢复）；需要令牌的源显示「待授权」，
           点「填令牌」粘进去即可，不用改文件。</p>
         <table class="srctbl">
@@ -552,6 +613,18 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
           <input id="simDepth" class="input mono" value="20" placeholder="深度">
           <button type="button" class="btn" id="btnSim">开始</button>
           <button type="button" class="btn" id="btnSimClear">结束</button>
+        </div>
+        <div class="row between" style="margin-top:12px"><label>海啸报文演练</label></div>
+        <p class="hint" style="margin-top:0">手动注入气象厅格式报文，测试横幅、面板、岸线、语音和桌面通知。解除报选「解除」。</p>
+        <div class="row">
+          <select id="tsuSimLevel" class="select">
+            <option value="forecast">津波预报（轻微海面变化）</option>
+            <option value="watch">海啸注意报</option>
+            <option value="warning">海啸警报</option>
+            <option value="major">大海啸警报</option>
+            <option value="cancel">解除</option>
+          </select>
+          <button type="button" class="btn" id="btnTsuSim">注入</button>
         </div>
       </div>
 
@@ -864,6 +937,7 @@ try{if(localStorage.getItem('eew.theme')==='light')document.documentElement.clas
 <script src="geo.js?v=207"></script>
 <script src="geo_jp.js?v=176"></script>
 <script src="geo_world.js?v=207"></script>
-<script src="app.js?v=309"></script>
+<script src="tsunami_geo.js?v=1"></script>
+<script src="app.js?v=318"></script>
 </body>
 </html>

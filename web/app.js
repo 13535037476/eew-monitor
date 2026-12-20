@@ -175,6 +175,9 @@
     alerts: [],
     sim: null,
     simSpeed: 1,
+    // 猜震源游戏：谜题 uid / 是否已揭晓 / 玩家猜测 / 结果。
+    // 未揭晓时游戏事件带 isGame=true 且 sim_true 为空，界面藏起一切线索。
+    game: { uid: '', picked: null, revealed: false, result: null, country: 'JP' },
     primary: {}, palert: null,
     stations: [],
     builtin: 0,
@@ -182,8 +185,8 @@
     stColor: LS.get('stColor', 'auto'),
     serverAudio: false,
     obs: null,
-    tsunami: null, lpgm: null, obsVoiceUid: 0, obsVoiceRisk: -1, obsKey: '', obsAt: 0,
-    tsuVoiceKey: '', tsuVoiceRank: 0, obsSokuhoKey: '', obsResultKey: '',
+    tsunami: null, tsunamiReplay: null, lpgm: null, obsVoiceUid: 0, obsVoiceRisk: -1, obsKey: '', obsAt: 0,
+    tsuVoiceKey: '', tsuVoiceRank: 0, tsuCancelKey: '', obsSokuhoKey: '', obsResultKey: '',
     palertStations: [],
     autoEv: null,      // 本地推算的弱震（JMA 不发时补位）
     onAt: new Map(),   // code → 该站第一次超过门槛的时刻（推发震时刻用）
@@ -194,7 +197,7 @@
       sound: true, speech: false, thJp: 4.5, thCn: 6, gqMag: 3,
       gqAlert: 4.5, notify: true,      // GQ 弹窗门槛 / 桌面通知
       gqSens: 1, gqHold: 300,          // GQ 台站灵敏度 / 亮灯保持秒数（跟官方对齐用）
-      gqPop: true, gqHalo: true,       // 检测详情弹窗 / 台站光晕
+      gqPop: true, gqHalo: true, gqOrigin: true,   // 弹窗 / 光晕 / 全球震源参与推定
       follow: true,                    // 有地震就飞到震中，没地震回中日全景
       quiet: false, quietFrom: 23, quietTo: 7, quietMag: 5.5,   // 夜间免打扰
 
@@ -229,7 +232,8 @@
     stUid: '', stKey: '', stMax: -1, stLvAt: {}, stRec: [], tipPin: '',
     kmoni: { ok: false, at: 0, ts: '', lv: {}, n: 0 },
     kmoniTop: new Set(),   // 正在摇晃里最强的 25 个站号（地图只给它们戴徽章）
-    history: { days: 30, minmag: 4.5, items: [], loading: false },
+    history: { days: 30, minmag: 4.5, items: [], loading: false, tab: 'eq',
+      tsuItems: [], tsuLoading: false },
     connected: false,
   };
 
@@ -399,6 +403,25 @@
     if (usesShindo(ev)) return LAB_RISK[lab] === undefined ? 0 : LAB_RISK[lab];
     const du = parseFloat(lab);
     return isFinite(du) ? riskOfDu(du) : 0;
+  }
+
+  // 猜震源游戏：是否处于「藏线索」阶段。
+  // 真值由服务端保管、绝不下发；界面只让测站一个个亮起来当线索。
+  // 玩家提交答案后 revealed=true，恢复波前/靶标/卡片真值供复盘。
+  function gameHidden(ev) {
+    if (!state.game.uid) return false;
+    if (state.game.revealed) return false;
+    ev = ev || currentEvent() || (state.sim && state.sim.active ? state.sim : null);
+    return !!(ev && ev.isGame);
+  }
+
+  // 猜震源对局全程（含揭晓后）：一切「系统推算」的痕迹都关掉——
+  // 波前、热力场、按推算场染色的整片台站、系统推定靶标。玩家只该看到
+  // 真实报到站（drawSimDetected）+ 揭晓后的真震源靶标，没有任何估算解。
+  function gameSession(ev) {
+    if (!state.game.uid) return false;
+    ev = ev || currentEvent() || (state.sim && state.sim.active ? state.sim : null);
+    return !!(ev && ev.isGame);
   }
 
   // ---------------- 「真相源」与「报告值」分离 ----------------
@@ -1204,24 +1227,69 @@
     MajorWarning: { label: '大津波警报', cls: 'g-majorwarning' },
     Warning: { label: '津波警报', cls: '' },
     Watch: { label: '津波注意报', cls: 'g-watch' },
+    // 「津波予報（若干の海面変動）」是最低一档：只是海面轻微变动、无害。
+    // 用单独的蓝色，别和橙色的注意报混成一个颜色，免得看着像警报。
+    Unknown: { label: '津波预报·海面微变', cls: 'g-forecast' },
   };
+  function tsuExpiry(t) {
+    if (!t) return 0;
+    return t.valid_ts || ((t.issued_ts || 0) + 12 * 3600);
+  }
+  function shownTsunami() { return state.tsunamiReplay || state.tsunami; }
+  function tsuShowable(t) {
+    if (!t || t.cancelled || !(t.areas || []).length || !t.issued_ts) return false;
+    return state.tsunamiReplay === t || nowSec() < tsuExpiry(t);
+  }
+  function tsuCondZh(s) {
+    return String(s || '')
+      .replace(/津波到達中と推測/g, '推测海啸正在到达')
+      .replace(/ただちに津波が到達/g, '海啸即将到达')
+      .replace(/津波到達/g, '海啸到达');
+  }
+  function paintTsuValid() {
+    const el = $('#tsunValid');
+    if (!el) return;
+    const t = shownTsunami();
+    if (!t || t.cancelled) { el.textContent = ''; return; }
+    const left = Math.max(0, tsuExpiry(t) - nowSec());
+    const tl = fmtHM(tsuExpiry(t), 9 * 3600);
+    let s = '有效期至 ' + tl;
+    if (state.tsunamiReplay) s = '历史报文（' + fmtHM(t.issued_ts, 9 * 3600) + '）· 有效期已过';
+    else if (left > 0) {
+      const h = Math.floor(left / 3600), m = Math.floor(left % 3600 / 60), sec = Math.floor(left % 60);
+      s += ' · 剩 ' + (h ? h + '时' : '') + m + '分' + sec + '秒';
+    } else s += ' · 已过期';
+    el.textContent = s;
+  }
   function renderTsuAlert() {
     const el = $('#tsuAlert');
     if (!el) return;
-    const t = state.tsunami;
-    const live = t && !t.cancelled && (t.areas || []).length && t.issued_ts &&
-      nowSec() - t.issued_ts < 6 * 3600;
-    if (!live) { el.hidden = true; return; }
+    const t = shownTsunami();
+    const replay = !!state.tsunamiReplay && t === state.tsunamiReplay;
+    const xb = $('#tsuAlertExit');
+    if (xb) xb.hidden = !replay;
+    // 有效期以 JMA 报文的 ValidDateTime 为准（同步到后端 valid_ts），旧报文回看时不受当前时间限制。
+    const live = tsuShowable(t);
+    const cancelReplay = replay && t && t.cancelled;
+    if (!live && !cancelReplay) { el.hidden = true; return; }
+    if (cancelReplay) {
+      el.className = 'tsualert g-forecast';
+      $('#tsuAlertTitle').textContent = '海啸解除（回看）';
+      $('#tsuAlertBody').textContent = t.headline_zh || t.headline || '海啸警报已解除';
+      $('#tsuAlertTime').textContent = '气象厅 ' + fmtHM(t.issued_ts, 9 * 3600);
+      el.hidden = false;
+      return;
+    }
     const order = { MajorWarning: 0, Warning: 1, Watch: 2 };
     const areas = t.areas.slice().sort((a, b) =>
       (order[a.grade] == null ? 9 : order[a.grade]) - (order[b.grade] == null ? 9 : order[b.grade]));
     const top = areas[0];
     const g = TSU_G[top.grade] || { label: '津波预报', cls: 'g-watch' };
     el.className = 'tsualert' + (g.cls ? ' ' + g.cls : '');
-    $('#tsuAlertTitle').textContent = g.label;
+    $('#tsuAlertTitle').textContent = g.label + (state.tsunamiReplay ? '（回看）' : '');
     const one = a => {
       const h = a.max && (a.max.text || (a.max.value != null ? a.max.value + 'm' : ''));
-      return a.name + (h ? ' ' + h : '');
+      return (a.name_zh || a.name) + (h ? ' ' + h : '');
     };
     $('#tsuAlertBody').textContent = areas.slice(0, 3).map(one).join(' · ') +
       (areas.length > 3 ? ' 等 ' + areas.length + ' 区' : '');
@@ -1233,38 +1301,72 @@
   // 注意报只有人声；警报/大警报先播「警报前奏」再念等级，顺序同气象厅播报。
   const TSU_RANK = { Watch: 1, Warning: 2, MajorWarning: 3 };
   const TSU_KEY = { Watch: 'tsunWatch', Warning: 'tsunWarn', MajorWarning: 'tsunMajor' };
+
+  function notifyTsunami(t, label, headline, tagKey) {
+    if (!state.settings.notify) return;
+    flashTitle(label + (t.place ? ' ' + t.place : ''));
+    if (!notifyReady(false)) return;
+    try {
+      const n = new Notification('震线 EEW · ' + label, {
+        body: (t.place ? t.place + ' · ' : '') + (headline || ''),
+        tag: 'tsu-' + tagKey, renotify: true, requireInteraction: true, silent: true,
+      });
+      n.onclick = () => {
+        try { window.focus(); } catch (e) { }
+        n.close();
+      };
+    } catch (e) { }
+  }
+
   function announceTsunami(t) {
     if (!t) return;
     if (t.cancelled) {
-      stopChannel('tsu');
-      state.tsuVoiceKey = 'cancel|' + (t.issued_ts || 0);
+      const ck = String(t.id || '') + '|' + (t.issued_ts || 0);
+      if (state.tsuCancelKey === ck) return;
+      state.tsuCancelKey = ck;
+      state.tsuVoiceKey = '';
       state.tsuVoiceRank = 0;
+      stopChannel('tsu');
+      const fresh = t.issued_ts && nowSec() - t.issued_ts <= 600;
+      if (fresh && state.settings.sound) {
+        const v = pickVoice('cancel');
+        if (v) playFiles([soundPath(v.file)], 0, 'tsunami', 30);
+      }
+      if (fresh) notifyTsunami(t, '海啸警报解除', t.headline_zh || t.headline || '海啸警报已解除', ck);
       return;
     }
     const areas = t.areas || [];
     if (!areas.length || !t.issued_ts) return;
-    // 启动时别把昨天的警报重播一遍：只报 10 分钟内新发表的
-    if (nowSec() - t.issued_ts > 600) return;
-    if (!state.settings.sound) return;
     let grade = '', rank = 0;
     for (const a of areas) {
       const r = TSU_RANK[a.grade] || 0;
       if (r > rank) { rank = r; grade = a.grade; }
     }
-    if (!rank) return;
-    // 同一份电文只播一次；续报升级（注意报→警报→大警报）再播
-    const key = (t.id || '') + '|' + t.issued_ts;
-    if (key === state.tsuVoiceKey && rank <= state.tsuVoiceRank) return;
-    state.tsuVoiceKey = key;
+    // 同一事件不重复播；只有首次出现、或等级升级才播。
+    // Unknown（津波预报/轻微海面变化）rank=0：只弹桌面通知，不播警报语音。
+    const eid = String(t.id || t.issued_ts);
+    const prevRank = (state.tsuVoiceKey === eid) ? (state.tsuVoiceRank || 0) : -1;
+    if (state.tsuVoiceKey === eid && rank <= prevRank) return;
+    state.tsuVoiceKey = eid;
     state.tsuVoiceRank = rank;
-    const files = [];
-    if (grade !== 'Watch') {
-      const s0 = pickVoice('tsunSiren');
-      if (s0) files.push(soundPath(s0.file));
+    state.tsuCancelKey = '';
+    // 启动时别把昨天/几分钟前的旧报重播一遍；只有新报和刚升级的才响。
+    if (nowSec() - t.issued_ts > 600) return;
+    const label = (TSU_G[grade] || TSU_G.Unknown || { label: '海啸预报' }).label;
+    const areaNames = areas.slice(0, 3).map(a => a.name_zh || a.name).join('、');
+    const headline = t.headline_zh || (areaNames + ' ' + label);
+    if (state.settings.sound && rank > 0) {
+      const files = [];
+      if (grade !== 'Watch') {
+        const s0 = pickVoice('tsunSiren');
+        if (s0) files.push(soundPath(s0.file));
+      }
+      const v = pickVoice(TSU_KEY[grade]);
+      if (v) files.push(soundPath(v.file));
+      if (files.length) playFiles(files, 0, 'tsunami', 30);
     }
-    const v = pickVoice(TSU_KEY[grade]);
-    if (v) files.push(soundPath(v.file));
-    if (files.length) playFiles(files, 0, 'tsunami', 30);
+    // 桌面通知走已有开关（设置→桌面通知）；首次/升级/解除都会弹。
+    notifyTsunami(t, label, headline, eid + '|' + (t.issued_ts || 0));
   }
 
   // ---------------- 海啸 ----------------
@@ -1540,9 +1642,9 @@
   // 否则地图上每个半岛、每个海湾都会被涂满，既看不出重点，也不是 JMA 的画法。
   // 一秒重建一次（签名里带秒和视图），平时只做 8 次 stroke。
   let coastPath = { sig: '', pred: null, hit: null, n: 0 };
-  function tsuCoastPaths(T, el) {
+  function tsuCoastPaths(T, el, forceClass) {
     const sig = [T.uid, Math.floor(el), view.s.toFixed(3), Math.round(view.tx),
-      Math.round(view.ty), view.w, view.h].join('|');
+      Math.round(view.ty), view.w, view.h, forceClass == null ? '' : forceClass].join('|');
     if (coastPath.sig === sig) return coastPath;
     const rings = tsuCoast(T);
     const NC = TSU_CLASS.length;
@@ -1555,9 +1657,9 @@
       const [x1, y1, p] = a, [x2, y2] = b;
       if ((x1 < -60 && x2 < -60) || (x1 > view.w + 60 && x2 > view.w + 60)) return;
       if ((y1 < -60 && y2 < -60) || (y1 > view.h + 60 && y2 > view.h + 60)) return;
-      const k = tsuClassOf(p[3]);
+      const k = forceClass == null ? tsuClassOf(p[3]) : forceClass;
       pred[k].moveTo(x1, y1); pred[k].lineTo(x2, y2);
-      if (p[2] <= el) { hit[k].moveTo(x1, y1); hit[k].lineTo(x2, y2); }
+      if (forceClass != null || p[2] <= el) { hit[k].moveTo(x1, y1); hit[k].lineTo(x2, y2); }
       n++;
     };
     for (const ring of rings) {
@@ -1581,14 +1683,100 @@
     return coastPath;
   }
 
+  // ---- 官方津波予報也要上地图（用内置的海岸线画法）----
+  // 气象厅报文按等级给岸段上色，颜色沿用上面 TSU_CLASS 的分级配色。
+  const TSU_OFF_RANK = { Unknown: 0, Watch: 1, Warning: 2, MajorWarning: 3 };
+  const TSU_OFF_CLASS = { Unknown: 0, Watch: 2, Warning: 4, MajorWarning: 5 };
+  const TSU_SHORT = { Unknown: '预报', Watch: '注意报', Warning: '警报', MajorWarning: '大警报' };
+  function officialTsuClass() {
+    const t = shownTsunami();
+    if (!t || t.cancelled || !(t.areas || []).length || !t.issued_ts) return null;
+    if (state.tsunamiReplay !== t && nowSec() > tsuExpiry(t)) return null;
+    let best = -1, cls = 0;
+    for (const a of t.areas) {
+      const r = TSU_OFF_RANK[a.grade];
+      if (r == null) continue;
+      if (r > best) { best = r; cls = TSU_OFF_CLASS[a.grade]; }
+    }
+    return best < 0 ? null : cls;
+  }
+  let offTsuCache = { key: '\u0000', val: null };
+  function officialTsunamiT() {
+    const t = shownTsunami();
+    if (!t || t.cancelled || !(t.areas || []).length) return null;
+    if (t.lat == null || t.lon == null) return null;
+    const key = 'off:' + t.id + '|' + t.issued_ts;
+    if (offTsuCache.key === key) return offTsuCache.val;
+    const mag = t.mag || 6.5, depth = t.depth || 10;
+    const T = { uid: key, lat: t.lat, lon: t.lon, mag, depth, h0: tsuAmpl(mag, depth) };
+    T.shd = shadowOf(T);
+    T.regions = tsuRegions(T);
+    offTsuCache = { key, val: T };
+    return T;
+  }
+
+  // 官方津波予報区の海岸線：气象厅发布的 tsunami.json（GeoJSON，按预报区 code）。
+  // 直接用官方几何，不再拿震级去推，范围才和气象厅完全一致。
+  function drawOfficialGeo() {
+    const t = shownTsunami();
+    const g = window.TSU_GEO;
+    if (!t || t.cancelled || !g || !g.features) return false;
+    const byCode = {};
+    for (const a of (t.areas || [])) if (a.code) byCode[String(a.code)] = a;
+    if (!Object.keys(byCode).length) return false;
+    const zf = clamp(Math.pow(view.s / (view.fit || 1), 0.34), 0.9, 2.3);
+    const NC = TSU_CLASS.length;
+    const paths = Array.from({ length: NC }, () => new Path2D());
+    let n = 0;
+    for (const f of g.features) {
+      const code = String((f.properties || {}).code || '');
+      const a = byCode[code];
+      if (!a) continue;
+      const cls = TSU_OFF_CLASS[a.grade];
+      const k = cls == null ? 0 : cls;
+      const lines = (f.geometry || {}).coordinates || [];
+      for (const line of lines) {
+        for (let i = 0; i < line.length; i++) {
+          const x = px(line[i][0]), y = py(line[i][1]);
+          if (i) paths[k].lineTo(x, y); else paths[k].moveTo(x, y);
+          n++;
+        }
+      }
+    }
+    if (!n) return false;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let k = 0; k < NC; k++) {
+      if (k >= TSU_BIG) {
+        ctx.strokeStyle = 'rgba(192,132,252,.20)';
+        ctx.lineWidth = TSU_CLASS[k].w * zf + 12;
+        ctx.stroke(paths[k]);
+      }
+      ctx.strokeStyle = TSU_CLASS[k].color + '0.96)';
+      ctx.lineWidth = TSU_CLASS[k].w * zf;
+      ctx.stroke(paths[k]);
+    }
+    ctx.restore();
+    return true;
+  }
+
   function drawTsunami(ev, el) {
-    const T = tsunamiOf(ev);
-    if (!T || !state.layers.waves) { state.tsu = null; syncTsuBox(null); return; }
+    const oc = officialTsuClass();
+    let T = tsunamiOf(ev);
+    if (oc != null) T = officialTsunamiT() || T;
+    if (!state.layers.waves) { state.tsu = null; syncTsuBox(null); return; }
+    if (oc != null && drawOfficialGeo()) {
+      state.tsu = T || state.tsu;
+      syncTsuBox(T, TSU.v * Math.max(0, el), el);
+      return;
+    }
+    if (!T) { state.tsu = null; syncTsuBox(null); return; }
     // 线宽随缩放走：全球视图下细，放大到县一级时加粗，避免「越看越像头发丝」。
     const zf = clamp(Math.pow(view.s / (view.fit || 1), 0.34), 0.9, 2.3);
     // ① 沿岸分级线：只铺达到发布标准的岸段，再把「波已经到了」的岸段用实色压上去。
     //    面板的地名判定独立于岸线采样，所以这里没有线也不隐藏面板。
-    const P = tsuCoastPaths(T, el);
+    const P = tsuCoastPaths(T, el, oc);
     state.tsu = T;
     const R = TSU.v * Math.max(0, el);                 // 已传播公里数
     syncTsuBox(T, R, el);
@@ -1629,33 +1817,33 @@
   }
 
   // ---- 海啸信息面板 ----
+  function tsuLayout() {
+    const box = $('#tsun');
+    if (!box) return;
+    const on = !box.hidden;
+    document.body.classList.toggle('tsu-on', on);
+    if (on) {
+      const h = box.offsetHeight || 0;
+      document.documentElement.style.setProperty('--tsu-h', (h + 14) + 'px');
+    }
+  }
+  window.addEventListener('resize', tsuLayout);
+
   let tsuBoxKey = '';
   function syncTsuBox(T, R, el) {
     const box = $('#tsun');
     if (!box) return;
-    if (!T) {
+    const tsu = tsuShowable(shownTsunami()) ? shownTsunami() : null;
+    if (!T && !tsu) {
       if (!box.hidden) { box.hidden = true; tsuBoxKey = ''; }
+      tsuLayout();
       return;
     }
-    const k = T.uid + '|' + Math.round((R || 0) / 5);
+    const k = tsu ? 'off|' + tsu.id + '|' + tsu.issued_ts : (T.uid + '|' + Math.round((R || 0) / 5));
     if (box.hidden) box.hidden = false;
-    if (k === tsuBoxKey) return;
+    const rb = $('#tsuReplayExit'); if (rb) rb.hidden = !state.tsunamiReplay;
+    if (k === tsuBoxKey) { tsuLayout(); return; }
     tsuBoxKey = k;
-    const now = R || 0;
-    const cur = tsuAmpAt(T.h0, now);
-    box.classList.toggle('big', T.h0 >= 5);
-    // 徽章直接显示「当前波前所处级别」，颜色跟着级别走——一眼看出是预报、注意报还是警报
-    const lv = TSU_CLASS[tsuClassOf(cur)];
-    const bd = box.querySelector('.tsun-badge');
-    if (bd) {
-      bd.textContent = lv.name;
-      bd.style.background = lv.color + '1)';
-      bd.style.color = lv.h >= 3 ? '#fff' : '#04121a';
-    }
-    $('#tsunH').textContent = cur < 0.1 ? '<0.1' : cur.toFixed(1);
-    $('#tsunSub').textContent = 'M' + (T.mag || 0).toFixed(1) + ' · 深 ' + Math.round(T.depth) +
-      'km · 震源波高 ' + T.h0.toFixed(1) + 'm';
-    $('#tsunNow').textContent = '波前 ' + Math.round(now) + ' km · 已走 ' + fmtTsuDur(el || 0);
     const sc = $('#tsunScale');
     if (sc && !sc.childElementCount) {
       sc.innerHTML = TSU_CLASS.map(c =>
@@ -1663,16 +1851,101 @@
         '<em>' + c.note + '</em></span>').join('');
     }
     const list = $('#tsunList');
-    const rows = T.regions || [];
-    list.innerHTML = rows.slice(0, 16).map(r => {
-      const left = r.eta - (el || 0);
-      const cl = TSU_CLASS[tsuClassOf(r.h)];
-      return '<div class="tsun-row' + (left <= 0 ? ' reach' : '') + '">' +
-        '<span>' + (r.pref || '境外') + '</span>' +
-        '<i>' + r.name + (r.cnt > 1 ? ' 等' + r.cnt + '处' : '') + '</i>' +
-        '<em style="color:' + cl.color + '1)">' + r.h.toFixed(1) + '</em>' +
-        '<b>' + (left <= 0 ? '已到达' : fmtTsuDur(left)) + '</b></div>';
-    }).join('');
+    const bd = box.querySelector('.tsun-badge');
+    const note = box.querySelector('.tsun-note');
+    const labelI = box.querySelector('.tsun-main i');
+    const unit = box.querySelector('.tsun-unit');
+    if (tsu) {
+      box.classList.add('off');
+      const areas = tsu.areas || [];
+      let top = areas[0], bestR = -1, bestV = -1;
+      for (const a of areas) {
+        const r = TSU_OFF_RANK[a.grade] == null ? 0 : TSU_OFF_RANK[a.grade];
+        const v = (a.max && a.max.value) || 0;
+        if (r > bestR || (r === bestR && v > bestV)) { bestR = r; bestV = v; top = a; }
+      }
+      const g = TSU_G[top.grade] || { label: '津波预报' };
+      const cls = TSU_OFF_CLASS[top.grade];
+      if (bd) {
+        bd.textContent = g.label;
+        bd.style.background = (cls == null ? TSU_CLASS[0].color : TSU_CLASS[cls].color) + '1)';
+        bd.style.color = '#04121a';
+      }
+      box.classList.toggle('big', top.grade === 'MajorWarning');
+      if (labelI) labelI.textContent = '预计最大波高';
+      let htxt = (top.max && top.max.text) || '';
+      let showUnit = false;
+      if (/[mM]$/.test(htxt)) { htxt = htxt.slice(0, -1); showUnit = true; }
+      else if (top.max && top.max.value != null) { htxt = String(top.max.value); showUnit = true; }
+      $('#tsunH').textContent = htxt || '—';
+      if (unit) unit.style.display = showUnit ? '' : 'none';
+      $('#tsunSub').textContent = (tsu.place ? tsu.place + ' · ' : '') +
+        (tsu.mag != null ? 'M' + Number(tsu.mag).toFixed(1) + ' · ' : '') +
+        (tsu.depth != null ? '深 ' + Math.round(tsu.depth) + 'km · ' : '') +
+        '气象厅 ' + fmtHM(tsu.issued_ts, 9 * 3600);
+      $('#tsunNow').textContent = state.tsunamiReplay ? '历史回看' : '官方报文';
+      if (note) note.textContent = '来源：气象厅官方津波予報 · 岸线按预报区';
+      const off = $('#tsunOfficial');
+      if (off) {
+        off.hidden = false;
+        $('#tsunHeadlineJp').textContent = tsu.headline || '';
+        $('#tsunHeadlineZh').textContent = tsu.headline_zh || '';
+        $('#tsunComment').textContent = tsu.comment || '';
+        $('#tsunCommentZh').textContent = tsu.comment_zh || '';
+        $('#tsunText').textContent = tsu.text || '';
+        $('#tsunTextZh').textContent = tsu.text_zh || '';
+        const lk = $('#tsunLink');
+        if (lk) {
+          if (tsu.official_url) { lk.href = tsu.official_url; lk.hidden = false; }
+          else lk.hidden = true;
+        }
+      }
+      paintTsuValid();
+      list.innerHTML = areas.map(a => {
+        const kc = TSU_OFF_CLASS[a.grade] == null ? 0 : TSU_OFF_CLASS[a.grade];
+        const cl = TSU_CLASS[kc];
+        const fs = a.first || {};
+        const ft = fs.time ? String(fs.time).replace(/^.*T/, '').slice(0, 5)
+          : tsuCondZh(fs.cond || '') || '—';
+        const orig = a.name || '';
+        const nm = a.name_zh || orig;
+        return '<div class="tsun-row">' +
+          '<span>' + (TSU_SHORT[a.grade] || '预报') + '</span>' +
+          '<i title="' + orig + '">' + nm + '</i>' +
+          '<em style="color:' + cl.color + '1)">' + ((a.max && a.max.text) || '—') + '</em>' +
+          '<b>' + ft + '</b></div>';
+      }).join('');
+    } else {
+      const off = $('#tsunOfficial'); if (off) off.hidden = true;
+      box.classList.remove('off');
+      const now = R || 0;
+      const cur = tsuAmpAt(T.h0, now);
+      box.classList.toggle('big', T.h0 >= 5);
+      const lv = TSU_CLASS[tsuClassOf(cur)];
+      if (bd) {
+        bd.textContent = lv.name;
+        bd.style.background = lv.color + '1)';
+        bd.style.color = lv.h >= 3 ? '#fff' : '#04121a';
+      }
+      if (labelI) labelI.textContent = '波前波高';
+      if (unit) unit.style.display = '';
+      if (note) note.textContent = '仅绘制预计波高 ≥0.2m 的岸段 · 波速 720km/h，近岸增水未计';
+      $('#tsunH').textContent = cur < 0.1 ? '<0.1' : cur.toFixed(1);
+      $('#tsunSub').textContent = 'M' + (T.mag || 0).toFixed(1) + ' · 深 ' + Math.round(T.depth) +
+        'km · 震源波高 ' + T.h0.toFixed(1) + 'm';
+      $('#tsunNow').textContent = '波前 ' + Math.round(now) + ' km · 已走 ' + fmtTsuDur(el || 0);
+      const rows = T.regions || [];
+      list.innerHTML = rows.slice(0, 16).map(r => {
+        const left = r.eta - (el || 0);
+        const cl = TSU_CLASS[tsuClassOf(r.h)];
+        return '<div class="tsun-row' + (left <= 0 ? ' reach' : '') + '">' +
+          '<span>' + (r.pref || '境外') + '</span>' +
+          '<i>' + r.name + (r.cnt > 1 ? ' 等' + r.cnt + '处' : '') + '</i>' +
+          '<em style="color:' + cl.color + '1)">' + r.h.toFixed(1) + '</em>' +
+          '<b>' + (left <= 0 ? '已到达' : fmtTsuDur(left)) + '</b></div>';
+      }).join('');
+    }
+    tsuLayout();
   }
 
   // 单起地震的 P/S 波前。strong=true 走主事件醒目样式（含标签/渐变），
@@ -1704,6 +1977,15 @@
       dP = Math.min(dP, cap * 1.18);
     }
     const rS = dS * kmPx(src.lat), rP = dP * kmPx(src.lat);
+    // 演练（模拟地震）：波前改成绿色闪烁，和真实地震的橙/青一眼分得开。
+    // 闪烁相位按事件已过时间走，两次闪烁之间不会因为重绘频率不同而乱跳。
+    const simMode = !!e.isSim;
+    const simFlash = simMode ? (0.50 + 0.50 * Math.abs(Math.sin(elapsed * 5.2))) : 1.0;
+    const colS = simMode ? 'rgba(62,255,140,.95)' : 'rgba(255,190,60,.95)';
+    const colSSoft = simMode ? 'rgba(62,255,140,.8)' : 'rgba(255,198,112,.8)';
+    const colSGlow = simMode ? 'rgba(62,255,140,.20)' : 'rgba(255,176,32,.18)';
+    const colP = simMode ? 'rgba(150,255,190,.85)' : 'rgba(150,225,255,.7)';
+    const colPSoft = simMode ? 'rgba(150,255,190,.75)' : 'rgba(150,225,255,.6)';
     // 起始阶段半径只有几像素，套在震中标记上会被看成「小圈」，
     // 所以从 10px 开始淡入、44px 转满，圆圈是连续长大的而不是突然冒出来卡住
     const fadeS = clamp((rS - 10) / 34, 0, 1);
@@ -1716,22 +1998,21 @@
     }
     if (fadeS > 0.02) {
       ctx.save();
-      ctx.globalAlpha = (strong ? fadeS : fadeS * 0.4) * fadeEnd;
-      ring(e, dS, strong ? 'rgba(255,190,60,.95)' : 'rgba(255,198,112,.8)', strong ? 2.0 : 1);
-      if (strong) ring(e, dS, 'rgba(255,176,32,.18)', 8);
+      ctx.globalAlpha = (strong ? fadeS : fadeS * 0.4) * fadeEnd * simFlash;
+      ring(e, dS, strong ? colS : colSSoft, strong ? 2.0 : 1);
+      if (strong) ring(e, dS, colSGlow, 8);
       ctx.restore();
     }
     if (fadeP > 0.02) {
       ctx.save();
-      ctx.globalAlpha = (strong ? 0.9 : 0.45) * fadeP * fadeEnd;
-      ring(e, dP, strong ? 'rgba(150,225,255,.7)' : 'rgba(150,225,255,.6)',
-        strong ? 1.3 : 0.9, [6, 6]);
+      ctx.globalAlpha = (strong ? 0.9 : 0.45) * fadeP * fadeEnd * simFlash;
+      ring(e, dP, strong ? colP : colPSoft, strong ? 1.3 : 0.9, [6, 6]);
       ctx.restore();
     }
     const cx = px(src.lon), cy = py(src.lat);
     if (strong) {
-      if (fadeS > 0.6 && fadeEnd > 0.05) ringLabel(src, dS, 'S 波', '#ffc04d');
-      if (fadeP > 0.6 && fadeEnd > 0.05) ringLabel(src, dP, 'P 波', '#9fd8ff');
+      if (fadeS > 0.6 && fadeEnd > 0.05) ringLabel(src, dS, 'S 波', simMode ? '#4dffa0' : '#ffc04d');
+      if (fadeP > 0.6 && fadeEnd > 0.05) ringLabel(src, dP, 'P 波', simMode ? '#b6ffd2' : '#9fd8ff');
       if (rS > 60 && fadeS > 0.4) {
         const rg = ctx.createRadialGradient(cx, cy, Math.max(0, rP), cx, cy, rS);
         rg.addColorStop(0, 'rgba(255,176,32,.02)');
@@ -1748,7 +2029,27 @@
   // 事情挪到地图另一侧时也能接着显示。
   function paintOverlay(ev, live, histPlaying, elapsed, firstCopy) {
     LATE.length = 0;                  // 上一帧若有异常没冲掉，别把旧牌子带进来
-    if (ev && state.layers.waves && (live || histPlaying) && elapsed > 0.6) {
+    // 猜震源游戏：
+    //   · 未揭晓——不画 P/S 波前、不做首帧取景（否则镜头飞到答案处=报点）；
+    //   · 揭晓后——用「真震源」回放一遍 P/S 波，让玩家看清波是怎么扫过各测站的。
+    //     sim_true 服务端不下发，这里用已揭晓的 state.game.truth 现造一个带真值的事件。
+    const hidGame = gameHidden(ev);            // 只在未揭晓为真
+    const inGame = gameSession(ev);            // 对局全程（含揭晓后）为真
+    let waveEv = ev, waveElapsed = elapsed;
+    if (ev && inGame && state.game.revealed && state.game.truth) {
+      const t = state.game.truth;
+      waveEv = Object.assign({}, ev, {
+        lat: t.lat, lon: t.lon, depth: t.depth, mag: t.mag,
+        sim_true: { lat: t.lat, lon: t.lon, depth: t.depth, mag: t.mag },
+        isSim: true,
+      });
+      // P/S 波从发震那一刻起就一直在后台按真实走时跑（测站被扫到才亮）。
+      // 揭晓后不重放：直接把这个真实波亮出来——elapsed 与测站亮起同一时钟，
+      // 圈的半径、扫到的位置，和当初每个站亮起的时刻严丝合缝；
+      // 波扫完有感边界（sim_wave_km）后按 fadeEnd 自然渐隐。
+      waveElapsed = elapsed;
+    }
+    if (ev && !hidGame && state.layers.waves && (live || histPlaying) && waveElapsed > 0.6) {
       // 多事件波前：同屏最多 waveN 起（1~10，默认 10），主事件最亮
       if (live && !state.historyEvent) {
         const N = clamp(Math.round(state.settings.waveN || 10), 1, 10);
@@ -1758,8 +2059,8 @@
           if (t > 0.6) drawWavesOf(o, false, t);
         }
       }
-      const w = drawWavesOf(ev, true, elapsed);
-      if (firstCopy) {
+      const w = drawWavesOf(waveEv, true, waveElapsed);
+      if (firstCopy && !inGame) {
         initialFrame(ev);
         autoFrame(w.rP, w.cx, w.cy);
       }
@@ -1767,19 +2068,26 @@
 
     // 海啸：比地震波慢两个数量级，画在波前下层，先铺海面再叠地震圈。
     // 但要等地震结束（终报之后）才铺——见 quakeSettled。
-    if (ev && (live || histPlaying) && quakeSettled(ev)) drawTsunami(ev, elapsed);
+    // 气象厅已经发了官方津波予報时，即使没有正在播放的 EEW 也要铺海岸线。
+    const offTsuLive = officialTsuClass() != null && state.layers.waves;
+    if (offTsuLive) drawTsunami(ev, elapsed);
+    else if (ev && !hidGame && (live || histPlaying) && quakeSettled(ev)) drawTsunami(ev, elapsed);
     else { state.tsu = null; syncTsuBox(null); }
 
-    if (state.layers.stations) drawStations(ev, live || !!state.historyEvent);
+    // 猜震源：台站只画待机灰点，不按推算场染色——那片橙圈等于把推定震中画出来。
+    // 「谁先晃、晃多猛」由下面 drawSimDetected 的真实报到点单独给。
+    if (state.layers.stations) drawStations(hidGame ? null : ev, live || !!state.historyEvent);
     drawLpgm();                                   // 长周期观测点（紫色圈）
     if (ev && ev.isSim) drawSimDetected(ev);   // 演练：报到的台站一个个亮起来
     if (state.layers.palert !== 0) drawPalert();   // 旧配置里没有这个键，默认开
     if (state.layers.gqst) drawGQActive();
     // 县震度标签跟着热力场一起退：演练终报 15 虚拟秒后停画，
     // 不然速報都出了地图上还飘着一圈黄橙色的「5強/4」圆点
-    if (ev && state.layers.field && state.layers.pref !== 0 &&
+    // 猜震源对局全程不画县震度标签、系统推定红靶——都是「推算」痕迹。
+    // 揭晓后只有金色真震源靶标（paintGameTruth）+ P/S 波回放，不出现第二套推算靶。
+    if (ev && !inGame && state.layers.field && state.layers.pref !== 0 &&
         !(ev.isSim && simFinalAge(ev) >= 15)) drawPrefLabels(ev);
-    if (ev && simFinalAge(ev) < 12) drawEpicenter(ev, live);
+    if (ev && !inGame && simFinalAge(ev) < 12) drawEpicenter(ev, live);
     if (live && !state.historyEvent) drawOtherEvents(ev);
     // 绿框放最后画：震中标靶正好压在台站簇中心，先画就被它整个盖住了
     drawShakeHints(ev);
@@ -1789,6 +2097,9 @@
     // 最后补「必须压在最上面」的小牌：波前 P/S、震中地名
     for (let i = 0; i < LATE.length; i++) { try { LATE[i](); } catch (e) { } }
     LATE.length = 0;
+    // 猜震源揭晓：金色靶标=真震源，蓝色十字=玩家猜测，两者压在最上层对照
+    try { paintGameTruth(); } catch (e) { }
+    try { paintGameGuess(); } catch (e) { }
   }
 
   function draw() {
@@ -1813,8 +2124,9 @@
     // 真实速報在事件收场后也照样铺：15 分钟内的地域级原文都算数
     const obFresh = state.obs && state.obs.pref &&
       nowSec() - (state.obs.report_ts || state.obs.origin_ts || 0) < 900;
-    const showField = obFresh ||
-      (!!ev && (live0 || !!state.historyEvent) && !simDone);
+    // 猜震源游戏未揭晓：热力场（哪片摇到几度）会直接暴露震中与范围，一律不铺。
+    const showField = gameSession(ev) ? false : (obFresh ||
+      (!!ev && (live0 || !!state.historyEvent) && !simDone));
     if (baseDirty) drawBase();
     const key = (ev ? ev.uid + '|' + (ev.serial || 0) : 'none') + (showField ? '' : '#off') +
       '|' + obsKeyOf();
@@ -2789,9 +3101,39 @@
     // 没到速報的话，终报后也按虚拟秒淡出（4s 起淡、12s 退完），
     // 否则这堆彩点会一直挂到演练过期，看起来就是「完事了还有黄点」。
     if (state.obs && state.obs.sim) return;
+    const inGame = gameSession(ev);
     const age = simFinalAge(ev);
-    if (age >= 12) return;
-    const fade = age > 4 ? clamp(1 - (age - 4) / 8, 0, 1) : 1;
+    if (age >= 12 && !inGame) return;
+    const fade = (!inGame && age > 4) ? clamp(1 - (age - 4) / 8, 0, 1) : 1;
+
+    if (inGame) {
+      // 猜震源：报到站画「震度数字徽章」——徽章上的数字是服务端按真值场算出的
+      // 该站实际震度（sim_det 第 3 项），正是玩家推理震中/震级/深度的唯一线索。
+      // 不画没数字的实心彩点，也不铺推算场染色。按震度从高到低取前若干站，
+      // 避免几百个徽章糊成一片；揭晓后也保留，方便和真震源对照。
+      const list = [];
+      for (let i = 0; i < det.length; i++) {
+        const p = det[i];
+        const g = gradeOf(p[2]);
+        if (!g.risk) continue;
+        const x = px(p[1]), y = py(p[0]);
+        if (x < -10 || y < -10 || x > view.w + 10 || y > view.h + 10) continue;
+        list.push({ x: x, y: y, risk: g.risk, v: p[2] });
+      }
+      list.sort((a, b) => b.v - a.v);
+      const cap = Math.min(list.length, 42);
+      ctx.save();
+      ctx.globalAlpha = 0.96 * fade;
+      for (let i = 0; i < cap; i++) {
+        const q = list[i];
+        const r = 5.0 + q.risk * 0.64;
+        const b = badgeOf(q.risk, r);
+        ctx.drawImage(b.cv, q.x - b.w / 2, q.y - b.w / 2, b.w, b.w);
+      }
+      ctx.restore();
+      return;
+    }
+
     const buckets = [];
     for (let i = 0; i < det.length; i++) {
       const p = det[i];
@@ -3323,6 +3665,77 @@
     ctx.restore();
   }
 
+  // 猜震源游戏：玩家落下的「我的猜测」标记（蓝色十字），和真相错开画。
+  function drawGamePick() {
+    // 用底图 layer 重绘触发点：把标记直接画在主 canvas（动态层每帧重画），
+    // 通过 paintOverlay 末尾挂一次；这里只负责存状态，真正画在 paintGameGuess。
+    baseDirty = true;
+  }
+  // 揭晓后：在「真震源」画一个醒目的靶标——这是本题答案，不再是系统推定位置。
+  // 用 truth 的坐标，绝不再走估算解；和玩家的蓝色十字并排，一眼看出差多远。
+  function paintGameTruth() {
+    const g = state.game;
+    if (!g.revealed || !g.truth) return;
+    const t = g.truth;
+    if (t.lat === undefined || t.lon === undefined) return;
+    const x = px(t.lon), y = py(t.lat);
+    if (x < -30 || y < -30 || x > view.w + 30 || y > view.h + 30) return;
+    const pulse = (Math.sin(performance.now() / 380) + 1) / 2;
+    ctx.save();
+    // 金色同心靶 + 十字，和演练的「推定震源」红靶明显区分
+    ctx.strokeStyle = 'rgba(255,209,92,' + (0.55 + pulse * 0.35) + ')';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(x, y, 9 + pulse * 6, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, y, 4.6, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffd15c'; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, 1.6, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,209,92,.55)'; ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x - 19, y); ctx.lineTo(x - 8, y);
+    ctx.moveTo(x + 8, y); ctx.lineTo(x + 19, y);
+    ctx.moveTo(x, y - 19); ctx.lineTo(x, y - 8);
+    ctx.moveTo(x, y + 8); ctx.lineTo(x, y + 19);
+    ctx.stroke();
+    ctx.font = '700 10px ui-monospace,monospace';
+    const txt = '真震源 M' + (t.mag || 0).toFixed(1) + ' · ' + Math.round(t.depth || 0) + 'km';
+    const w = ctx.measureText(txt).width;
+    ctx.fillStyle = 'rgba(6,10,16,.86)';
+    roundRect(ctx, x - w / 2 - 6, y + 22, w + 12, 16, 4);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,209,92,.5)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#ffd15c';
+    ctx.fillText(txt, x - w / 2, y + 33);
+    ctx.restore();
+  }
+
+  function paintGameGuess() {
+    const p = state.game.picked;
+    if (!p || !state.game.uid) return;
+    const x = px(p.lon), y = py(p.lat);
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = 'rgba(96,200,255,.95)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(x, y, 12, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x - 22, y); ctx.lineTo(x - 7, y);
+    ctx.moveTo(x + 7, y); ctx.lineTo(x + 22, y);
+    ctx.moveTo(x, y - 22); ctx.lineTo(x, y - 7);
+    ctx.moveTo(x, y + 7); ctx.lineTo(x, y + 22);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = '700 9.5px ui-monospace,monospace';
+    const txt = state.game.revealed ? '我猜的' : '我的猜测';
+    const w = ctx.measureText(txt).width;
+    ctx.fillStyle = 'rgba(6,10,16,.8)';
+    roundRect(ctx, x + 15, y - 23, w + 10, 16, 4);
+    ctx.fill();
+    ctx.fillStyle = '#60c8ff';
+    ctx.fillText(txt, x + 20, y - 12);
+    ctx.restore();
+  }
+
   function drawFocus(ev) {
     const f = state.focus, x = px(f.lon), y = py(f.lat);
     ctx.save();
@@ -3572,6 +3985,20 @@
       state.simPick.lon = +lon.toFixed(3);
       markSimPick();
       baseDirty = true;
+      return;
+    }
+    // 猜震源游戏：点地图选「自己猜的震中」，落一个标记，不触发关注点
+    if (state.gamePicking) {
+      state.game.picked = { lat: +lat.toFixed(2), lon: +lon.toFixed(2) };
+      state.gamePicking = false;
+      try { drawGamePick(); } catch (e) { }
+      const c = $('#gpPickCoord');
+      if (c) c.textContent = state.game.picked.lat.toFixed(2) + '°, ' + state.game.picked.lon.toFixed(2) + '°';
+      const b = $('#gpPickBtn');
+      if (b) b.textContent = '重新点选震中';
+      baseDirty = true;
+      toast('已选震中：' + state.game.picked.lat.toFixed(2) + '°, ' + state.game.picked.lon.toFixed(2) + '°');
+      try { openGamePanel(); } catch (e) { }   // 点完把面板叫回来，方便填震级/深度
       return;
     }
     // 和悬停用同一套像素判定：按度数判会在缩小的地图上「点不准」（0.35° 可能只有几个像素）
@@ -3946,6 +4373,8 @@
   const voiceState = { key: '', uid: '', serial: 0, max: '', at: 0, cancelled: false, stopped: '', ev: null };
   function announceEvent(ev) {
     if (!state.settings.voice || !ev) return;
+    // 猜震源游戏未揭晓：语音会念出地名/震级，等于报答案——静音
+    if (gameHidden(ev)) return;
     // 推算事件不念白：它不是官方速报，念出来会和真报文混淆
     if (ev.auto) return;
     // 语音包是日文。日本事件直接用；中国事件只在没开中文 TTS 时才用语音包，
@@ -4280,7 +4709,9 @@
           ? (s.latency_ms ? s.latency_ms + ' ms' : '正常')
           : s.state === 'down' ? '断流'
             : s.state === 'stale' ? '缓存' : '连接中';
-        const extra = (s.id === 'globalquake' && s.role) ? ' · ' + s.role : '';
+        const extra = ((s.id === 'globalquake' && s.role) ? ' · ' + s.role : '') +
+          (s.last_report_str ? ' · 报文 ' + s.last_report_str : '') +
+          (s.last_err ? ' · 错' : '');
         return '<div class="srcrow ' + cls + '"><i></i><b>' +
           (SHORT[s.id] || s.name_zh || s.id) + '</b><span>' + stateTxt + extra + '</span></div>';
       }).join('') || '<div class="srcrow"><b>暂无数据源</b></div>';
@@ -4437,6 +4868,34 @@
         estEl.classList.toggle('solo', !!(mxEl && mxEl.hidden));
       }
     }
+    // 震源推定整合：谁参与、误差多大，一句话写清楚
+    const fuseEl = $('#heroFuse'), fuseVal = $('#heroFuseVal');
+    if (fuseEl) {
+      const f = ev.origin_fused;
+      if (f && !hist) {
+        const CN = {
+          stations: '台站反演', centroid: '震度质心', globalquake: 'GQ',
+          jma_eew: '气象厅', jma_sokuho: '震度速报', cap_jma: 'CapQuake·日',
+          eqsc: 'EQSC', cn_eew: '中国台网', sc_eew: '四川', fj_eew: '福建',
+          cq_eew: '重庆', cap_cea: 'CapQuake·中', cwa_eew: '台湾CWA',
+          cap_cwa: 'CapQuake·台', usgs: 'USGS', earlyest: 'INGV', ings: 'INGV'
+        };
+        const srcs = f.sources || [];
+        const cn = srcs.map(k => CN[k] || k);
+        const multi = !f.single && srcs.length > 1;
+        fuseVal.textContent = multi
+          ? ('±' + Math.round(f.spread_km) + 'km · ' + srcs.length + '源')
+          : (srcs[0] === 'stations' ? ('台站反演 · ' + (f.n || 0) + '站')
+                                    : (cn[0] || '单源'));
+        fuseEl.title = '震源推定整合：' + (cn.join(' + ') || '—') +
+          (multi ? ('\n各路震源的加权离散度 ±' + f.spread_km + ' km（越小越一致）')
+                 : '\n只有一个来源，不显示误差') +
+          (f.confidence != null ? ('\n置信度 ' + Math.round(f.confidence * 100) + '%') : '');
+        fuseEl.hidden = false;
+      } else {
+        fuseEl.hidden = true;
+      }
+    }
     const intEl = $('#heroInt');
     intEl.textContent = est.label;
     intEl.classList.add('chip-int');
@@ -4511,6 +4970,38 @@
     $('#heroBar').style.width = clamp(elapsed / span * 100, 0, 100) + '%';
     $('#heroP').style.left = clamp(est.tp / span * 100, 0, 100) + '%';
     $('#heroS').style.left = clamp(est.ts / span * 100, 0, 100) + '%';
+
+    // 猜震源游戏未揭晓：地名、震级、深度、各路推定全部打码——
+    // 这些是玩家要猜的答案，绝不能出现在卡片上。测站报到点照常亮。
+    if (gameHidden(ev)) {
+      $('#heroBadge').textContent = '猜震源 · 进行中';
+      $('#heroSrc').textContent = '仅凭测站反应判断 · 答案已隐藏';
+      $('#heroPlace').textContent = '？？？（震中待猜）';
+      $('#heroMag').textContent = '?';
+      $('#heroDepth').textContent = '?';
+      for (const id of ['heroSerial', 'heroMax', 'heroEst', 'heroPS',
+                        'heroFuse', 'heroAdv', 'heroEst', 'heroPS']) {
+        const e = document.getElementById(id);
+        if (e) e.hidden = true;
+      }
+      $('#heroInt').textContent = '?';
+      // 关注点/走时这些推算值保留会泄露震中方向，一并隐藏
+      const sEl = $('#heroScale'), fEl = $('#heroFocus');
+      if (sEl) sEl.textContent = '—';
+      if (fEl) fEl.textContent = '未知';
+      for (const id of ['phasesRow', 'heroWatch']) {
+        const e = document.getElementById(id);
+        if (e) e.hidden = true;
+      }
+    } else if (state.game.revealed && state.game.truth && ev && ev.isGame) {
+      // 揭晓后：卡片直接写「真震源」，不再展示系统推算的 place/mag/depth
+      const t = state.game.truth;
+      $('#heroBadge').textContent = '猜震源 · 已揭晓';
+      $('#heroSrc').textContent = '真·震源（非推算）';
+      $('#heroPlace').textContent = String(t.place || '真·震中');
+      $('#heroMag').textContent = (t.mag || 0).toFixed(1);
+      $('#heroDepth').textContent = Math.round(t.depth || 10);
+    }
 
     renderAlts(ev, hist);
   }
@@ -5474,7 +5965,9 @@
     const rows = list.map(s => {
       // 「主」只标预警与观测两类：目录（震后测定）比延迟没意义，
       // 它们本来就是几十秒后才更新的东西。
-      const main = (s.kind === 'eew' || s.kind === 'obs') ? primaryOf(s.id) : null;
+      const grp = (s.kind === 'eew' || s.kind === 'obs')
+        ? (((state.primary || {})[s.kind] || {})[s.country || 'OT'] || null) : null;
+      const main = grp && grp.id === s.id ? grp : null;
       // GQ 主备：官方有两台（server / server-backup），客户端自己会切。
       // 切到备用时挂个「备」角标，鼠标悬停能看两台各自的体检结果。
       const alt = (s.id === 'globalquake' && s.role && s.role.indexOf('备') >= 0)
@@ -5499,18 +5992,26 @@
       const nmTxt = (s.id === 'globalquake') ? 'GlobalQuake' : (SRC_TITLE[s.id] || s.name_zh);
       const rate = s.stream ? '实时流' : ((s.poll || '—') + 's');
       const prov = '<span class="prov">' + esc(s.provider || 'Wolfx') + ' · ' + rate + '</span>';
-      // 延迟只留数字，状态词放小字：窄侧边栏里也放得下
-      const stTxt = st[2] ? st[2] : st[1];
-      return '<tr' + (main ? ' class="is-main"' : '') + (off ? ' class="src-off"' : '') + '>' +
-        '<td class="nm" title="' + esc((SRC_TITLE[s.id] || s.name_zh) + ' · ' + (s.provider || '')) + '">' +
-        esc(nmTxt) +
-        (main ? '<i class="pmain">主</i>' : '') + alt + gqsw + tk + prov + '</td>' +
+      const stTxt = st[1] + (s.state === 'ok' && s.latency_ms ? ' ' + s.latency_ms + 'ms' : '');
+      const meta = '<span class="srcmeta">报文 ' + esc(s.last_report_str || '—') + '</span>' +
+        (s.last_err ? '<span class="srcmeta err" title="' + esc(String(s.last_err)) + '">最近错误 ' + esc(s.last_err_str || '') + '</span>' : '');
+      const pmBtn = (!main && grp && !off && s.state === 'ok' && grp.id !== s.id)
+        ? '<button type="button" class="srcmain" data-sid="' + esc(s.id) + '">设为主</button>' : '';
+      const autoBtn = (main && grp && grp.manual)
+        ? '<button type="button" class="srcmain auto" data-sid="' + esc(s.id) + '" data-auto="1">自动</button>' : '';
+      const mainTag = main ? '<i class="pmain" title="' + esc(grp.manual ? '手动指定主源' : '延迟最低自动主源') + '">主</i>' : '';
+      const rcls = [main ? 'is-main' : '', off ? 'src-off' : ''].filter(Boolean).join(' ');
+      return '<tr' + (rcls ? ' class="' + rcls + '"' : '') + '>' +
+        '<td class="nm" title="' + esc((SRC_TITLE[s.id] || s.name_zh) + ' · ' + (s.provider || '') +
+          (s.last_report_str ? ' · 最近报文 ' + s.last_report_str : '') +
+          (s.last_err ? ' · 最近错误 ' + s.last_err : '')) + '">' +
+        esc(nmTxt) + mainTag + alt + gqsw + tk + pmBtn + autoBtn + prov + '</td>' +
         '<td class="st" title="' + esc(s.stream
           ? ('长连接推流 · 已收 ' + (s.packets || 0) + ' 包 · 最后一包 ' +
              (s.last_pkt_age != null ? s.last_pkt_age + 's 前' : '—'))
           : ('每 ' + (s.poll || '—') + ' 秒抓一次')) + '">' +
         (s.stream ? '流' : (s.poll || '—') + 's') + '</td>' +
-        '<td class="st"><i class="sdot ' + st[0] + '"></i>' + esc(stTxt) + '</td>' +
+        '<td class="st"><i class="sdot ' + st[0] + '"></i>' + esc(stTxt) + meta + '</td>' +
         '<td class="sw">' + sw + '</td></tr>';
     });
     rows.push('<tr><td class="nm">历史目录 FDSN<span class="prov">USGS · 按需</span></td>' +
@@ -6039,25 +6540,100 @@
   }
 
   // ---------------- 历史 ----------------
+  function paintHistTab() {
+    const eq = state.history.tab !== 'tsu';
+    const title = $('#histTitle');
+    if (title) title.textContent = eq ? '历史地震' : '海啸历史';
+    const filters = $('#histFilters'); if (filters) filters.hidden = !eq;
+    const hl = $('#histList'); if (hl) hl.hidden = !eq;
+    const tl = $('#tsuHistList'); if (tl) tl.hidden = eq;
+    $$('#histTabs button').forEach(b => b.classList.toggle('on', b.dataset.htab === state.history.tab));
+  }
   async function openSheet() {
     $('#sheet').hidden = false;
-    await loadHistory();
+    paintHistTab();
+    if (state.history.tab === 'tsu') await loadTsuHistory();
+    else await loadHistory();
   }
   function closeSheet() { $('#sheet').hidden = true; }
+
+  async function loadTsuHistory() {
+    if (state.history.tsuLoading) return;
+    state.history.tsuLoading = true;
+    if (state.history.tab === 'tsu') $('#histHint').textContent = '加载中…';
+    try {
+      const r = await fetch('/api/tsunami/history?limit=80', { cache: 'no-store' });
+      const d = await r.json();
+      state.history.tsuItems = d.items || [];
+      if (state.history.tab === 'tsu') {
+        $('#histHint').textContent = state.history.tsuItems.length + ' 条报文';
+        renderTsuHistory();
+      }
+    } catch (e) {
+      if (state.history.tab === 'tsu') $('#histHint').textContent = '加载失败，稍后重试';
+    }
+    state.history.tsuLoading = false;
+  }
+
+  function renderTsuHistory() {
+    const box = $('#tsuHistList');
+    if (!box) return;
+    const items = state.history.tsuItems || [];
+    if (!items.length) {
+      box.innerHTML = '<div style="padding:24px;text-align:center;color:#8b95a5">暂无海啸报文历史</div>';
+      return;
+    }
+    box.innerHTML = items.map(e => {
+      let top = null, best = -1;
+      for (const a of (e.areas || [])) {
+        const r = TSU_OFF_RANK[a.grade] == null ? 0 : TSU_OFF_RANK[a.grade];
+        if (r > best) { best = r; top = a; }
+      }
+      const gshort = e.cancelled ? '解除' : (top ? (TSU_SHORT[top.grade] || '预报') : '预报');
+      const cls = e.cancelled ? 'ot' : (top && top.grade === 'MajorWarning' ? 'jp' : top && top.grade === 'Warning' ? 'jp' : 'cn');
+      const head = e.headline_zh || e.headline || (e.cancelled ? '津波予報を解除しました' : '海啸报文');
+      const on = state.tsunamiReplay && state.tsunamiReplay.key === e.key ? ' on' : '';
+      return '<div class="hrow tsurow' + on + '" data-tkey="' + esc(e.key || '') + '">' +
+        '<span class="tag ' + cls + '">' + esc(gshort) + '</span>' +
+        '<div class="body"><div class="l1">' + esc(head) + '</div>' +
+        '<div class="l2"><span>' + fmtShort(e.issued_ts, 9 * 3600) + '</span>' +
+        '<span>' + esc(e.place || '—') + '</span>' +
+        '<span>' + ((e.areas || []).length) + ' 区</span></div></div>' +
+        '<span class="mag" style="font-size:11px">' + (e.cancelled ? '解除' : '官方') + '</span></div>';
+    }).join('');
+  }
+
+  function selectTsuHistory(key) {
+    const e = (state.history.tsuItems || []).find(x => x.key === key);
+    if (!e) return;
+    state.tsunamiReplay = e;
+    state.historyEvent = null;
+    state.histReplayAt = 0;
+    closeSheet();
+    if (e.lat != null && e.lon != null) {
+      focusOnEvent({ uid: 'tsu-hist-' + (e.key || ''), country: 'JP', lat: e.lat, lon: e.lon }, true);
+    }
+    tsuBoxKey = '';
+    renderTsuAlert();
+    renderAll();
+    toast((e.cancelled ? '海啸解除报文回看 · ' : '海啸报文回看 · ') + (e.headline_zh || e.headline || ''));
+  }
 
   async function loadHistory() {
     if (state.history.loading) return;
     state.history.loading = true;
-    $('#histHint').textContent = '加载中…';
+    if (state.history.tab === 'eq') $('#histHint').textContent = '加载中…';
     try {
       const q = 'days=' + state.history.days + '&minmag=' + state.history.minmag + '&limit=600';
       const r = await fetch('/api/history?' + q, { cache: 'no-store' });
       const d = await r.json();
       state.history.items = d.items || [];
-      $('#histHint').textContent = d.count + ' 条 · 本地 ' + d.archive + ' · USGS ' + d.usgs;
-      renderHistory();
+      if (state.history.tab === 'eq') {
+        $('#histHint').textContent = d.count + ' 条 · 本地 ' + d.archive + ' · USGS ' + d.usgs;
+        renderHistory();
+      }
     } catch (e) {
-      $('#histHint').textContent = '加载失败，稍后重试';
+      if (state.history.tab === 'eq') $('#histHint').textContent = '加载失败，稍后重试';
     }
     state.history.loading = false;
   }
@@ -6758,6 +7334,30 @@
       }
     });
   }
+  // ---- 右上角一键录制（和设置里的「开启自动录屏」是同一个开关）----
+  const btnRecQuick = $('#btnRecQuick');
+  function paintRecQuick() {
+    if (!btnRecQuick) return;
+    const on = !!state.settings.recOn;
+    btnRecQuick.classList.toggle('on', on);
+    btnRecQuick.textContent = on ? '录制中' : '录制';
+    btnRecQuick.title = on
+      ? '自动录屏已开启：地震达标会自动录一段，熄屏也能录。点击关闭'
+      : '点击开启自动录屏：地震达标自动录制（需在设置里选好震级/来源）';
+  }
+  if (btnRecQuick) {
+    btnRecQuick.addEventListener('click', () => {
+      state.settings.recOn = !state.settings.recOn;
+      LS.set('settings', state.settings);
+      const chk = $('#optRec');
+      if (chk) chk.checked = !!state.settings.recOn;
+      try { syncAwake(); } catch (e) { }
+      paintRecQuick();
+      toast(state.settings.recOn ? '自动录屏已开启' : '自动录屏已关闭');
+    });
+    paintRecQuick();
+  }
+
   // ---- 自动录屏设置 ----
   const recEls = {
     on: $('#optRec'), kbps: $('#optRecKbps'), view: $('#optRecView'),
@@ -7309,7 +7909,7 @@
     ['#optHuman', 'human'], ['#optStHuman', 'stHuman'], ['#optStVoice', 'stVoice'],
     ['#optStAfterFinal', 'stAfterFinal'], ['#optAutoZoom', 'autoZoom'],
     ['#optNotify', 'notify'], ['#optFollow', 'follow'], ['#optQuiet', 'quiet'],
-    ['#optGqPop', 'gqPop'], ['#optGqHalo', 'gqHalo']];
+    ['#optGqPop', 'gqPop'], ['#optGqHalo', 'gqHalo'], ['#optGqOrigin', 'gqOrigin']];
   function syncSettingsUI() {
     for (const [id, key] of SET_CTRLS) { const el = $(id); if (el) el.checked = !!state.settings[key]; }
     const dc = $('#optDecay');
@@ -7832,6 +8432,161 @@
     toast('演练已结束');
   });
 
+  // ================= 猜震源游戏 =================
+  // 谜题真值只在服务端；前端只见测站报到（sim_det），据此猜震中/震级/深度。
+  const gp = {
+    panel: $('#gamePanel'), intro: $('#gpNewWrap'), heroBtn: $('#gpStartBig'),
+    play: $('#gpPlay'), result: $('#gpResult'), actions: $('#gpActions'),
+  };
+  state.gamePicking = false;
+  let gpPoll = 0;
+
+  function openGamePanel() {
+    gp.panel.hidden = false;
+    // 已有进行中的谜题就显示答题区；否则停在最显眼的「开始」态
+    if (state.game.uid && !state.game.result) showGamePlay();
+    else if (state.game.result) showGameResult(state.game.result);
+    else {
+      gp.intro.hidden = false;
+      if (gp.heroBtn) gp.heroBtn.hidden = false;
+    }
+  }
+  function closeGamePanel() { gp.panel.hidden = true; }
+
+  function showGamePlay() {
+    gp.intro.hidden = true;
+    if (gp.heroBtn) gp.heroBtn.hidden = true;
+    gp.play.hidden = false;
+    gp.result.hidden = true;
+    gp.actions.hidden = true;
+    const c = $('#gpPickCoord');
+    if (c) c.textContent = state.game.picked
+      ? state.game.picked.lat.toFixed(2) + '°, ' + state.game.picked.lon.toFixed(2) + '°'
+      : '未选择';
+    const b = $('#gpPickBtn');
+    if (b) b.textContent = state.game.picked ? '重新点选震中' : '在地图上点选震中';
+    startGamePoll();
+  }
+
+  function startGamePoll() {
+    clearInterval(gpPoll);
+    const tick = () => {
+      const ev = state.sim && state.sim.active ? state.sim : null;
+      const det = ev && ev.isGame ? (ev.sim_det || []) : [];
+      const seen = $('#gpSeen');
+      if (seen) seen.textContent = det.length;
+      const ph = $('#gpPhase');
+      if (ph) {
+        if (ev && ev.final) ph.textContent = '已终报 · 请提交答案';
+        else if (det.length) ph.textContent = '测站正在陆续报到…';
+        else ph.textContent = '等待第一站响应…';
+      }
+      if (!state.game.uid) clearInterval(gpPoll);
+    };
+    tick();
+    gpPoll = setInterval(tick, 1000);
+  }
+
+  async function gameNew() {
+    const cc = $('#gpCountry').value;
+    try {
+      const r = await fetch('/api/game/new', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ country: cc }),
+      }).then(x => x.json());
+      if (!r.ok) { toast('生成失败：' + (r.error || '服务未响应')); return; }
+      state.game = { uid: r.game, picked: null, revealed: false, result: null, country: cc };
+      state.gamePicking = false;
+      $('#gpMag').value = '6.5';
+      $('#gpDepth').value = '20';
+      toast('谜题已生成 · 盯住测站，谁先晃？');
+      showGamePlay();
+    } catch (e) { toast('生成失败 · 服务未响应'); }
+  }
+
+  async function gameSubmit() {
+    if (!state.game.uid) { toast('请先生成谜题'); return; }
+    if (!state.game.picked) { toast('请先在地图上点选你猜的震中'); return; }
+    const mag = parseFloat($('#gpMag').value);
+    const dep = parseFloat($('#gpDepth').value);
+    if (!isFinite(mag) || !isFinite(dep)) { toast('震级和深度要填数字'); return; }
+    const btn = $('#gpSubmit');
+    btn.disabled = true; btn.textContent = '判卷中…';
+    try {
+      const r = await fetch('/api/game/answer', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ game: state.game.uid,
+          lat: state.game.picked.lat, lon: state.game.picked.lon,
+          mag: mag, depth: dep }),
+      }).then(x => x.json());
+      if (!r.ok) { toast('判卷失败：' + (r.error || '服务未响应')); return; }
+      state.game.result = r.result;
+      state.game.truth = r.truth;
+      state.game.answer = r.answer;
+      state.game.revealed = true;     // 揭晓：显示后台真实运行的 P/S 波、金色靶标、卡片真值
+      clearInterval(gpPoll);
+      showGameResult(r.result);
+      toast('揭晓：得分 ' + r.result.score + '（' + r.result.rank + '级）');
+    } catch (e) { toast('判卷失败 · 服务未响应'); }
+    finally { btn.disabled = false; btn.textContent = '提交答案'; }
+  }
+
+  function showGameResult(res) {
+    const t = state.game.truth, a = state.game.answer;
+    gp.intro.hidden = true; if (gp.heroBtn) gp.heroBtn.hidden = true;
+    gp.play.hidden = true; gp.actions.hidden = false;
+    gp.result.hidden = false;
+    const rankColor = { S:'#ffd15c', A:'#7ee081', B:'#60c8ff', C:'#ffb45c', D:'#ff7d7d' }[res.rank] || '#fff';
+    let html = '<div class="gp-rank" style="color:' + rankColor + '">' + res.rank + ' 级 · ' + res.score + ' 分</div>' +
+      '<div class="gp-score">位置 ' + res.s_loc + ' + 震级 ' + res.s_mag + ' + 深度 ' + res.s_dep + ' = ' + res.score + '</div>';
+    if (t) {
+      html += '<div class="gp-row"><span>真·震中</span><b>' + t.lat.toFixed(2) + '°, ' + t.lon.toFixed(2) + '°</b></div>' +
+        '<div class="gp-row"><span>真·震级 / 深度</span><b>M' + t.mag.toFixed(1) + ' · ' + Math.round(t.depth) + 'km</b></div>' +
+        '<div class="gp-row"><span>真·位置</span><b>' + (t.place || '—') + '</b></div>';
+    }
+    html += '<div class="gp-row"><span>震中误差</span><b>' + res.dist_km + ' km</b></div>' +
+      '<div class="gp-row"><span>震级误差</span><b>' + res.dmag.toFixed(1) + '</b></div>' +
+      '<div class="gp-row"><span>深度误差</span><b>' + res.ddep.toFixed(0) + ' km</b></div>' +
+      '<div class="gp-score" style="margin-top:7px">地图上的蓝色十字是你猜的；金色靶标是真震源（没有系统推算）。</div>';
+    gp.result.innerHTML = html;
+  }
+
+  $('#btnGame').addEventListener('click', openGamePanel);
+  $('#gpClose').addEventListener('click', closeGamePanel);
+  $('#gpStart').addEventListener('click', gameNew);
+  if (gp.heroBtn) gp.heroBtn.addEventListener('click', gameNew);
+  $('#gpSubmit').addEventListener('click', gameSubmit);
+  $('#gpPickBtn').addEventListener('click', () => {
+    // 关掉演练选点，避免两套点选打架
+    const opt = $('#optSimPick');
+    if (opt && opt.checked) { opt.checked = false; opt.dispatchEvent(new Event('change')); }
+    state.gamePicking = true;
+    toast('请在地图上点选你猜的震中');
+    closeGamePanel();   // 收起面板，露出地图让人点
+  });
+  $('#gpAgain').addEventListener('click', () => {
+    clearInterval(gpPoll);
+    fetch('/api/sim/clear', { method: 'POST', body: '{}' });
+    state.game = { uid: '', picked: null, revealed: false, result: null, country: $('#gpCountry').value };
+    gp.intro.hidden = false; if (gp.heroBtn) gp.heroBtn.hidden = false;
+    gp.play.hidden = true; gp.result.hidden = true; gp.actions.hidden = true;
+    baseDirty = true;
+    toast('点「开始猜震源」开新一局');
+  });
+  $('#gpClear').addEventListener('click', async () => {
+    clearInterval(gpPoll);
+    await fetch('/api/sim/clear', { method: 'POST', body: '{}' });
+    state.sim = null;
+    state.game = { uid: '', picked: null, revealed: false, result: null, country: 'JP' };
+    state.gamePicking = false;
+    gp.intro.hidden = false; if (gp.heroBtn) gp.heroBtn.hidden = false;
+    gp.play.hidden = true; gp.result.hidden = true; gp.actions.hidden = true;
+    baseDirty = true;
+    closeGamePanel();
+    toast('游戏已结束');
+  });
+  window.__game = state.game;   // 调试用
+
   // ---------------- 控件 ----------------
   let toastTimer = 0;
   function toast(msg) {
@@ -7886,6 +8641,46 @@
     const row = e.target.closest('.hrow'); if (!row) return;
     selectHistory(row.dataset.uid);
   });
+  $('#histTabs').addEventListener('click', e => {
+    const b = e.target.closest('button[data-htab]'); if (!b) return;
+    state.history.tab = b.dataset.htab;
+    paintHistTab();
+    if (state.history.tab === 'tsu') loadTsuHistory(); else loadHistory();
+  });
+  $('#tsuHistList').addEventListener('click', e => {
+    const row = e.target.closest('.hrow[data-tkey]'); if (!row) return;
+    selectTsuHistory(row.dataset.tkey);
+  });
+  function exitTsuReplay() {
+    state.tsunamiReplay = null;
+    tsuBoxKey = '';
+    renderTsuAlert();
+    renderAll();
+    toast('已退出海啸回看');
+  }
+  $('#tsuReplayExit').addEventListener('click', exitTsuReplay);
+  $('#tsuAlertExit').addEventListener('click', exitTsuReplay);
+  const btnTsuSim = $('#btnTsuSim');
+  if (btnTsuSim) btnTsuSim.addEventListener('click', async () => {
+    const sel = $('#tsuSimLevel');
+    const level = sel ? sel.value : 'forecast';
+    btnTsuSim.disabled = true;
+    try {
+      const r = await fetch('/api/tsunami/sim', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: level }),
+      }).then(x => x.json());
+      if (!r.ok) { toast('海啸演练失败：' + (r.error || '未知错误'), 5000); return; }
+      state.tsunamiReplay = null;
+      tsuBoxKey = '';
+      try { dlg.close(); } catch (e) { }
+      toast('海啸演练已注入：' + (sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : level));
+    } catch (err) {
+      toast('海啸演练请求失败：' + err.message, 5000);
+    } finally {
+      btnTsuSim.disabled = false;
+    }
+  });
 
   $('#phasesRow').addEventListener('click', () => {
     const box = $('#calcBox');
@@ -7921,6 +8716,28 @@
       }
     } catch (err) {
       toast('请求失败：' + err.message);
+    }
+  });
+
+  document.addEventListener('click', async e => {
+    const b = e.target && e.target.closest ? e.target.closest('.srcmain') : null;
+    if (!b) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const sid = b.getAttribute('data-sid') || '';
+    const auto = b.getAttribute('data-auto') === '1';
+    b.disabled = true;
+    try {
+      const r = await fetch('/api/source/primary', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: sid, auto: auto }),
+      }).then(x => x.json());
+      if (!r.ok) { toast('切换主源失败：' + (r.error || '未知错误'), 5000); return; }
+      toast(auto ? '主源已恢复自动选择' : '已手动设为主源，10 秒内生效');
+    } catch (err) {
+      toast('切换主源请求失败：' + err.message, 5000);
+    } finally {
+      b.disabled = false;
     }
   });
 
@@ -8141,18 +8958,32 @@
   // 注意：服务端分块累积（71 包），首查可能只有几百站——没到齐就继续轮询，
   // 逐次覆盖刷新（灰点随到随画），到齐（s.length >= n）才停。
   let gqStTries = 0;
+  // GQ 台站表：服务端是分块累积的（71 包），页面打开时可能只收到几百站。
+  // 以前只在「s.length < n」时重试——可服务端 n 就是"当前已知数"，两者相等时
+  // 前端会误判"已收齐"从而永久停在那一刻，这就是「测站加载不全」。
+  // 现在改成常驻轮询：n 变了就整表换掉，收齐后放慢到 45 秒看一眼。
+  let gqStN = -1;
   (function loadGQStations() {
-    fetch('/api/gq_stations', { cache: 'no-store' }).then(r => r.json()).then(d => {
-      if (d && d.s && d.s.length) {
-        state.gqSt = d.s;
-        state.gqIdx = new Map();
-        for (const s of d.s) state.gqIdx.set(s[0], s);
-        baseDirty = true;
-        if (d.s.length < d.n && ++gqStTries < 40) { setTimeout(loadGQStations, 4000); return; }
-      } else if (++gqStTries < 40) {
-        setTimeout(loadGQStations, 8000);
-      }
-    }).catch(() => { if (++gqStTries < 40) setTimeout(loadGQStations, 15 * 1000); });
+    fetch('/api/gq_stations', { cache: 'no-store' })
+      .then(r => r.json())
+      .then(d => {
+        let delay = 45000;
+        if (d && d.s && d.s.length) {
+          if (d.n !== gqStN) {
+            gqStN = d.n;
+            state.gqSt = d.s;
+            state.gqIdx = new Map();
+            for (const s of d.s) state.gqIdx.set(s[0], s);
+            baseDirty = true;
+            // 还没齐（分块还在来）就 4 秒后再问，齐了就慢慢跟
+            if (d.s.length < d.n) delay = 4000;
+          }
+        } else {
+          delay = 8000;
+        }
+        setTimeout(loadGQStations, delay);
+      })
+      .catch(() => setTimeout(loadGQStations, 20000));
   })();
   // 图例（含 kmoni 帧时间戳与「Ns前」）以前只在有震动时刷新，看着像「不更新」。
   // 这里挂到主循环上每秒刷一次，帧时间戳会肉眼可见地逐秒跳。
@@ -8247,4 +9078,8 @@
     if (displayEvent()) renderHero();
     tryAutoRec();
   }, 250);
+  setInterval(() => {
+    paintTsuValid();
+    renderTsuAlert();
+  }, 1000);
 })();

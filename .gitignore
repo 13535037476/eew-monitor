@@ -17,6 +17,11 @@ data/users.db
 data/users/
 data/settings.json
 data/certs/
+# B 站上传会话（含 cookie），以及本机数据源开关 / 手动主源 / 海啸历史
+data/bili.json
+data/source_off.json
+data/source_primary.json
+data/tsunami_history.json
 
 # ---------- 日志与调试快照 ----------
 *.log

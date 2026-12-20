@@ -915,11 +915,20 @@ html.light #updNote.warn{color:#a3730f}
 .srctbl { table-layout: fixed; width: 100%; }
 .srctbl col.c-name { width: auto; }
 .srctbl col.c-poll { width: 44px; }
-.srctbl col.c-state { width: 84px; }
+.srctbl col.c-state { width: 132px; }
 .srctbl col.c-sw { width: 34px; }
 .srctbl th, .srctbl td { padding: 4px 5px; }
 .srctbl td.nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srctbl td.nm .prov { display: block; font-size: 10px; opacity: .55; line-height: 1.15; }
+.srctbl .srcmeta { display: block; font-family: var(--mono); font-size: 9px; line-height: 1.25;
+  opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srctbl .srcmeta.err { color: #fca5a5; opacity: .95; }
+.srctbl .srcmain { margin-left: 5px; padding: 1px 6px; font-size: 10px; line-height: 15px;
+  border-radius: 8px; border: 1px solid rgba(110,168,254,.5);
+  background: rgba(110,168,254,.12); color: #9fc3ff; cursor: pointer; }
+.srctbl .srcmain:hover { background: rgba(110,168,254,.24); }
+.srctbl .srcmain.auto { border-color: rgba(255,196,107,.45); color: #ffc46b;
+  background: rgba(255,196,107,.10); }
 .srctbl td.sw { text-align: center; padding-right: 2px; }
 .srctbl .gqsw, .srctbl .gqauto { font-size: 10px; padding: 0 4px; line-height: 14px; margin-left: 2px; }
 

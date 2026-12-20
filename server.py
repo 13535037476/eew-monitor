@@ -5,6 +5,7 @@
 """
 import argparse
 import copy
+import origin_fusion
 import hashlib
 import json
 import ssl
@@ -777,6 +778,130 @@ def _blank_state():
     }
 
 
+# ---------------- 海啸报文历史（发布 / 升级 / 解除） ----------------
+_TSU_HIST_PATH = os.path.join(DATA_DIR, "tsunami_history.json")
+_TSU_HIST = []
+_TSU_HIST_LOADED = False
+_TSU_HIST_LOCK = threading.Lock()
+
+
+def _tsu_hist_load():
+    global _TSU_HIST, _TSU_HIST_LOADED
+    if _TSU_HIST_LOADED:
+        return
+    _TSU_HIST_LOADED = True
+    try:
+        with open(_TSU_HIST_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, list):
+            _TSU_HIST = d[:200]
+        elif isinstance(d, dict) and isinstance(d.get("items"), list):
+            _TSU_HIST = d["items"][:200]
+    except (OSError, ValueError):
+        _TSU_HIST = []
+
+
+def _tsu_hist_save():
+    try:
+        os.makedirs(os.path.dirname(_TSU_HIST_PATH), exist_ok=True)
+        tmp = _TSU_HIST_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_TSU_HIST[:200], f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, _TSU_HIST_PATH)
+    except OSError:
+        pass
+
+
+def record_tsunami(t):
+    """把每次海啸报文（含升级/解除）落盘，供历史面板回看；演练不记。"""
+    if not isinstance(t, dict) or t.get("sim"):
+        return
+    tid = str(t.get("id") or "")
+    its = t.get("issued_ts") or 0
+    if not tid or not its:
+        return
+    key = tid + "|" + str(int(its)) + "|" + ("c" if t.get("cancelled") else "a")
+    _tsu_hist_load()
+    with _TSU_HIST_LOCK:
+        for x in _TSU_HIST:
+            if x.get("key") == key:
+                return
+        rec = {}
+        for k in ("id", "issued_ts", "cancelled", "source", "raw_time", "headline",
+                  "headline_zh", "text", "text_zh", "comment", "comment_zh", "valid_ts",
+                  "official_url", "place", "mag", "lat", "lon", "depth", "areas"):
+            if k in t:
+                rec[k] = t.get(k)
+        rec["key"] = key
+        rec["saved_ts"] = time.time()
+        _TSU_HIST.insert(0, rec)
+        del _TSU_HIST[200:]
+        _tsu_hist_save()
+
+
+_DRILL_AREAS = [
+    ("100", "北海道太平洋沿岸東部"), ("101", "北海道太平洋沿岸中部"),
+    ("201", "青森県太平洋沿岸"), ("210", "岩手県"), ("220", "宮城県"),
+]
+_DRILL_LEVELS = {
+    "forecast": ("Unknown", "<0.2m", 0.2, "津波予報（若干の海面変動）を発表しました。",
+                 "已发布海啸预报（轻微海面变化）。", "若干の海面変動が予想されますが、被害の心配はありません。"),
+    "watch": ("Watch", "1m", 1.0, "津波注意報を発表しました。", "已发布海啸注意报。",
+              "津波注意報が発表されました。海岸や川の河口から離れてください。"),
+    "warning": ("Warning", "3m", 3.0, "津波警報を発表しました。", "已发布海啸警报。",
+                "津波警報が発表されました。直ちに高台へ避難してください。"),
+    "major": ("MajorWarning", "10m", 10.0, "大津波警報を発表しました。", "已发布大海啸警报。",
+              "大津波警報が発表されました。直ちに高台へ避難してください。"),
+}
+
+
+def _drill_tsunami(level):
+    level = str(level or "forecast").lower()
+    now = time.time()
+    if level == "cancel":
+        headline = "津波警報・注意報・予報を解除しました。"
+        return {
+            "id": "drill-cancel-" + str(int(now * 1000)), "issued_ts": now,
+            "cancelled": True, "areas": [], "source": "気象庁（演练）",
+            "raw_time": datetime.datetime.fromtimestamp(
+                now, datetime.timezone(datetime.timedelta(hours=9))).isoformat(),
+            "headline": headline, "headline_zh": "已解除海啸警报、注意报和预报。",
+            "text": "※これは訓練です。", "text_zh": "※这是演练。",
+            "comment": "", "comment_zh": "", "valid_ts": now + 6 * 3600,
+            "official_url": "", "place": "海啸演练", "mag": 7.5,
+            "lat": 38.0, "lon": 142.0, "depth": 20.0, "sim": True, "drill": level,
+        }
+    spec = _DRILL_LEVELS.get(level)
+    if not spec:
+        return None
+    grade, htext, hval, headline, headline_zh, comment = spec
+    areas = []
+    for code, name in _DRILL_AREAS:
+        areas.append({
+            "grade": grade, "label": sources.TSU_GRADE.get(grade, "津波予報"),
+            "code": code, "name": name, "name_zh": sources.zh_tsunami_text(name),
+            "immediate": grade != "Unknown",
+            "first": {"time": (datetime.datetime.fromtimestamp(
+                now + 600, datetime.timezone(datetime.timedelta(hours=9))).isoformat()
+                if grade != "Unknown" else ""),
+                "cond": "ただちに津波が到達" if grade != "Unknown" else ""},
+            "max": {"text": htext, "value": hval},
+        })
+    return {
+        "id": "drill-" + level + "-" + str(int(now * 1000)),
+        "issued_ts": now, "cancelled": False, "areas": areas,
+        "source": "気象庁（演练）",
+        "raw_time": datetime.datetime.fromtimestamp(
+            now, datetime.timezone(datetime.timedelta(hours=9))).isoformat(),
+        "headline": headline, "headline_zh": headline_zh,
+        "text": "※これは訓練です。", "text_zh": "※这是演练。",
+        "comment": comment, "comment_zh": sources.zh_tsunami_text(comment),
+        "valid_ts": now + 6 * 3600, "official_url": "",
+        "place": "海啸演练", "mag": 7.5, "lat": 38.0, "lon": 142.0,
+        "depth": 20.0, "sim": True, "drill": level,
+    }
+
+
 def current_bucket():
     return getattr(_TLS, "bucket", "")
 
@@ -970,7 +1095,19 @@ SIM_PRESETS = {
            ("熊本県熊本地方", 32.75, 130.75), ("北海道胆振地方", 42.70, 141.90)],
     "CN": [("四川雅安芦山", 30.25, 102.95), ("云南大理漾濞", 25.65, 99.95),
            ("甘肃陇南", 33.40, 104.90), ("青海玉树", 33.10, 96.80)],
+    # 台湾：猜震源游戏限定 JP/TW；演练台站走 P-Alert（见 _sim_field）。
+    "TW": [("花蓮縣附近", 24.10, 121.65), ("台東縣附近", 22.85, 121.15),
+           ("宜蘭縣附近", 24.70, 121.80), ("高雄市附近", 22.85, 120.45),
+           ("台南市附近", 23.15, 120.35)],
 }
+
+# 猜震源游戏只开日本 / 台湾（用户要求）：台湾用 P-Alert 台网 + 震度体系。
+GAME_COUNTRIES = ("JP", "TW")
+
+
+def _norm_game_country(v):
+    """游戏区域归一：只认 JP/TW，其余一律 JP。"""
+    return "TW" if str(v or "").upper() == "TW" else "JP"
 
 # ---------------- 地名反查 ----------------
 # 演练时用户可以在地图上点任意位置当震中。以前这里图省事，从 SIM_PRESETS 里
@@ -1142,18 +1279,20 @@ def station_intensity(mag, depth, lat, lon, country):
     """
     if lat is None or lon is None:
         return sim_intensity(mag, depth, country)
+    if country == "TW":
+        stations = [{"lat": s["y"], "lon": s["x"]} for s in _palert_stations()["stations"]]
+    else:
+        stations = [s for s in station_data.STATIONS if s.get("country") == country]
     best = -99.0
-    for st in station_data.STATIONS:
-        if st.get("country") != country:
-            continue
+    for st in stations:
         epi = station_data.distance_km(lat, lon, st["lat"], st["lon"])
         r = max(math.hypot(epi, depth), 3.0)
         p = pgv_surface(mag, depth, r)
-        v = (2.68 + 1.72 * math.log10(max(p, 0.01))) if country == "JP" \
+        v = (2.68 + 1.72 * math.log10(max(p, 0.01))) if country in ("JP", "TW") \
             else (6 + math.log2(max(p / 100.0, 1e-5) / 0.06))
         if v > best:
             best = v
-    if country == "JP":
+    if country in ("JP", "TW"):
         return shindo_label(best)
     return str(round(max(1, min(12, best)), 1))
 
@@ -1316,17 +1455,23 @@ SIM_OBS_LAG = 120.0       # 终报之后再过这么久才发震度速報（真�
 SIM_DETECT_MAX = 0        # 0 = 不限，已报台站全部下发（前端本来就是按点画）
 SIM_FIT_ST = 40           # 反演只用摇得最强的这些台站（够用且快）
 
+# ---- 猜震源游戏 ----
+# 真值只存在服务端，绝不随事件下发给前端（前端只能看到测站反应）。
+# 每条记录：uid -> {"truth": {...}, "answer": {...或None}, "ts": 时间}
+GAME = {}
+GAME_LOCK = threading.RLock()
+
 
 def _sim_value(country, mag, depth, r):
-    """某个斜距 r 上的震度值（JP=计测震度，CN=中国烈度）"""
+    """某个斜距 r 上的震度值（JP/TW=计测震度，CN=中国烈度）"""
     p = pgv_surface(mag, depth, r)
-    if country == "JP":
+    if country in ("JP", "TW"):
         return 2.68 + 1.72 * math.log10(max(p, 0.01))
     return 6 + math.log2(max(p / 100.0, 1e-5) / 0.06)
 
 
 def _sim_model(country):
-    """日本用 JMA2001（气象厅自己的表），其他地方用 AK135。"""
+    """日本用 JMA2001，台湾/其它用 AK135。"""
     return "jma2001" if country == "JP" else "ak135"
 
 
@@ -1340,20 +1485,32 @@ def _sim_tt(epi, depth, model="ak135"):
     return tp, ts
 
 
-def _sim_field(country, lat, lon, depth, mag):
+def _sim_field(country, lat, lon, depth, mag, game=False):
     """真实场：每个台站摇到什么程度、P/S 波什么时候到（按 P 波到达升序）
 
     阈值取「有感」：JP 计测震度 0.5（绿框那一档），CN 烈度 1.5。
     没到阈值的不进列表——现实里那些台站也不会报「摇了」。
+    猜震源游戏：台湾/日本都把阈值压低，让更多台站报「摇了」——
+    玩家只有测站反应这一条线索，报到站太密反而不够判断，太稀又没得猜。
     """
     out = []
     if lat is None or lon is None:
         return out, 1.0
-    thr = 0.5 if country == "JP" else 1.5
+    thr = 0.5 if country in ("JP", "TW") else 1.5
+    if game:
+        # 游戏专用：比正式演练(0.5)低一档，报到站明显变多又不至于全台网糊成一片
+        # 0.2 会让 786 个 P-Alert 站几乎全亮(=785)，失去「谁先晃」的推理空间；
+        # 0.35 实测约 200~400 站，密度够判断、又留得下梯度。
+        thr = 0.35
     model = _sim_model(country)
-    for st in station_data.STATIONS:
-        if st.get("country") != country:
-            continue
+    # 猜震源游戏的台湾用 P-Alert 台网（主台网表里没有 TW 站）。
+    # P-Alert 字段：x=经度, y=纬度, n=名称, a=地区；震度体系与 JP 一致。
+    if country == "TW":
+        stations = [{"lat": s["y"], "lon": s["x"], "region": s.get("a", ""),
+                     "name": s.get("n", "")} for s in _palert_stations()["stations"]]
+    else:
+        stations = [s for s in station_data.STATIONS if s.get("country") == country]
+    for st in stations:
         epi = station_data.distance_km(lat, lon, st["lat"], st["lon"])
         r = max(math.hypot(epi, depth), 3.0)
         v = _sim_value(country, mag, depth, r)
@@ -1368,12 +1525,11 @@ def _sim_field(country, lat, lon, depth, mag):
         # 震中选在了离任何台站都很远的地方（比如海里点了个 CN 演练）：
         # 降低阈值再试一轮，还是没有就按「最近的 12 个台站、至少有点微动」兜底，
         # 不然演练会卡在「台站检测中」永远等不到第一报。
-        for st in station_data.STATIONS:
-            if st.get("country") != country:
-                continue
+        for st in stations:
             epi = station_data.distance_km(lat, lon, st["lat"], st["lon"])
             r = max(math.hypot(epi, depth), 3.0)
-            v = max(_sim_value(country, mag, depth, r), 0.2 if country == "JP" else 0.8)
+            v = max(_sim_value(country, mag, depth, r),
+                    0.2 if country in ("JP", "TW") else 0.8)
             tp, ts = _sim_tt(epi, depth, model)
             out.append({"lat": st["lat"], "lon": st["lon"], "v": round(v, 2),
                         "epi": epi, "tp": tp, "ts": ts, "dt": ts - tp,
@@ -1483,7 +1639,8 @@ def sim_sequence(uid, true, country, place):
     """
     lat, lon = true["lat"], true["lon"]
     depth, base_mag = true["depth"], true["mag"]
-    field, tt_scale = _sim_field(country, lat, lon, depth, base_mag)
+    is_game = str(uid).startswith("GAME-")     # 猜震源游戏：报到站要更密
+    field, tt_scale = _sim_field(country, lat, lon, depth, base_mag, game=is_game)
     model = _sim_model(country)
     rng = random.Random(uid + "-est")
 
@@ -1504,7 +1661,8 @@ def sim_sequence(uid, true, country, place):
         t_first = max(0.6, field[SIM_MIN_ST - 1]["tp"] + 0.8 - pref)
     else:
         t_first = 4.0
-    felt = _sim_felt_km(country, base_mag, depth, 1.0 if country == "JP" else 1.5)
+    felt = _sim_felt_km(country, base_mag, depth,
+                        1.0 if country in ("JP", "TW") else 1.5)
     ts_felt = ttable.time_km("S", felt, depth, model)
     if ts_felt is None:
         ts_felt = felt / SIM_S_KMPS
@@ -1513,9 +1671,11 @@ def sim_sequence(uid, true, country, place):
     _wave = ttable.dist_km("S", (t_end + pref) / max(1e-6, tt_scale), depth, model)
     wave_km = min(felt, _wave if _wave is not None else felt)
 
-    # 报数跟着时长走：每 ~8 虚拟秒一报，不设上限（大地震自然报得多）
+    # 报数跟着时长走：普通演练每 ~8 虚拟秒一报（速報节奏），不设上限。
+    # 猜震源游戏改成 0.5 虚拟秒一报：站跟着波前连续亮，玩家才能按
+    # 「谁先晃、晃多猛」精确收敛震中——报数一稀就只能跳着猜。
     span = max(1.0, t_end - t_first)
-    n_rep = max(SIM_MIN_REPORTS, int(math.ceil(span / SIM_REPORT_STEP)) + 1)
+    n_rep = max(SIM_MIN_REPORTS, int(math.ceil(span / (0.5 if is_game else SIM_REPORT_STEP))) + 1)
     times = [t_first + (t_end - t_first) * k / (n_rep - 1) for k in range(n_rep)]
 
     i, obs_done, vt = 0, False, 0.0
@@ -1564,18 +1724,45 @@ def sim_sequence(uid, true, country, place):
                     # 真震源 / 真实波速：只给「波前 + 台站震度场」用，卡片不显示。
                     # 波前要按真实的 P/S 传播才和台站亮起的时刻对得上；
                     # 靶标和文字仍用上面那套估算值（正确震源是要藏起来的）。
-                    "sim_true": {"lat": lat, "lon": lon, "depth": depth,
-                                 "mag": round(base_mag, 1)},
+                    # 猜震源游戏：真值只留服务端评分，绝不下发——下发 None，
+                    # 前端 srcOf() 见 falsy 就退回估算解，波前/热力场即使被误画
+                    # 也不会暴露真值（空对象 {} 是 truthy，会让坐标变 undefined，故用 None）。
+                    "sim_true": (None if cur.get("isGame") else
+                                 {"lat": lat, "lon": lon, "depth": depth,
+                                  "mag": round(base_mag, 1)}),
                     "sim_tt_scale": round(tt_scale, 4),
                     # 这一报「已经报到的台站」：图上一个个亮起来的就是它们
                     "sim_det": [[s["lat"], s["lon"], s["v"]]
                                 for s in (seen if not SIM_DETECT_MAX else seen[:SIM_DETECT_MAX])],
                 })
+                # 演练的震源也走同一套融合流程：两路独立估计——
+                #   ① S-P 走时差反演（准，但台站方位偏时容易偏）
+                #   ② 震度场加权质心（糙，但方位覆盖好时很稳）
+                # 两路一致就收敛，不一致时 spread 会如实变大，这正是「整合」的意义。
+                try:
+                    used_n = min(len(seen), SIM_FIT_ST)
+                    cand = {
+                        "lat": est["lat"], "lon": est["lon"],
+                        "depth": est["depth"], "mag": mag_e,
+                        "origin_ts": cur.get("origin_ts", 0), "sim_seen": used_n,
+                    }
+                    wsum = sum(max(0.5, s0["v"]) ** 2 for s0 in seen) or 1.0
+                    clat = sum(s0["lat"] * max(0.5, s0["v"]) ** 2 for s0 in seen) / wsum
+                    clon = sum(s0["lon"] * max(0.5, s0["v"]) ** 2 for s0 in seen) / wsum
+                    cand2 = dict(cand, lat=round(clat, 3), lon=round(clon, 3))
+                    ev["origin_fused"] = origin_fusion.fuse([
+                        origin_fusion.candidate(cand, "stations"),
+                        origin_fusion.candidate(cand2, "centroid", weight=0.40),
+                    ])
+                except Exception:
+                    traceback.print_exc()
                 if country == "JP":
                     ev["pref_intensity"] = pref_true
                 STATE["sim"] = ev
-                # 与真实报文同构：演练也占 eew 槽位（真实电文一到会被顶掉）
-                STATE["eew"][country] = dict(ev)
+                # 演练**不占** eew 槽位。
+                # 以前这里写 STATE["eew"][country] = ev，等于把「该国的真实地震」
+                # 换成演练：真实电文一到又反过来把演练顶掉，两者互相踩。
+                # 现在演练只活在 STATE["sim"] 里，由 build_state 单独挂进 eew_list。
                 STATE["alerts"].insert(0, {
                     "key": "%s#%d" % (uid, i), "uid": uid, "country": country,
                     "place": ev.get("place"), "mag": ev["mag"], "depth": ev["depth"],
@@ -1647,6 +1834,9 @@ def poll_once(src):
     if src.get("fetch") == "lpgm":
         # 气象厅长周期：HTML 列表 + Shift_JIS CSV，不能走 JSON 通道
         return sources.lpgm_fetch()
+    if src.get("fetch") == "tsunami":
+        # 气象厅津波予報：直读官方 bosai JSON（P2PQuake 中继已停更）
+        return sources.tsunami_fetch()
     if src.get("post") == "palert":
         # GraphQL POST，不走 session_json（那条路是 GET + 系统代理）
         return sources.palert_realtime(0)
@@ -1725,6 +1915,10 @@ def source_loop(src):
                 "errors_total": errors,
                 "has_data": True,
             })
+            pts = sources.payload_ts(src["id"], payload)
+            if pts:
+                rt["last_report_ts"] = pts
+                rt["last_report_str"] = time.strftime("%H:%M:%S", time.localtime(pts))
             if payload != last_payload:
                 last_payload = payload
                 apply_payload(src, payload)
@@ -1732,12 +1926,15 @@ def source_loop(src):
             errors = 0
         except Exception as exc:
             errors += 1
+            msg = "%s: %s" % (type(exc).__name__, exc)
             rt.update({
                 "ok": False,
-                "err": "%s: %s" % (type(exc).__name__, exc),
+                "err": msg,
                 "latency_ms": int((time.time() - started) * 1000),
                 "errors_total": errors,
                 "last_err_ts": time.time(),
+                "last_err": msg,
+                "last_err_str": time.strftime("%H:%M:%S"),
             })
             publish()
         time.sleep(src["poll"])
@@ -1852,6 +2049,10 @@ def _apply_payload_one(src, payload):
             tsu = sources.apply_of(sid, payload)
             if tsu is not None:
                 STATE["tsunami"] = tsu
+                try:
+                    record_tsunami(tsu)
+                except Exception:
+                    pass
         elif src["kind"] == "lpgm":
             if payload:
                 STATE["lpgm"] = payload
@@ -1966,20 +2167,71 @@ def build_state():
         if sim and now - (sim.get("report_ts") or sim.get("origin_ts") or 0) > 300:
             STATE["sim"] = None
             sim = None
-        # 演练在 eew 槽位里的副本：只在「同名演练本体还活着」时保留，否则撤掉。
-        # 以前过期只清 sim 本体，槽位里那份拷贝带着 active 标记永远挂着——
-        # 等于一场「休眠地震」：每个新开的页面都能看到它，录屏这类按
-        # eew_list 触发的逻辑也会被它带偏。
+        # 旧版把演练副本塞进 eew 槽位，留下过「休眠地震」（过期了还挂着 active）。
+        # 现在演练独立存放，这里只需把残留的旧副本清掉，然后把活着的演练挂到列表尾部：
+        # 真实地震永远排在前面，演练不抢主卡；只有演练时才轮到它当第一条。
         for c in ("JP", "CN", "TW"):
             slot = STATE["eew"].get(c)
-            if not (slot and slot.get("source") == "sim"):
-                continue
-            if not (sim and sim.get("uid") == slot.get("uid")):
+            if slot and slot.get("source") == "sim":
                 STATE["eew"][c] = None
-                eew[c] = None   # build_state 前面拿过浅拷贝，本帧返回的也一并清掉
+                eew[c] = None
+        if sim and (sim.get("serial") or 0) >= 1 and (now - (sim.get("report_ts") or 0) < 900):
+            sim_ev = dict(sim)
+            sim_ev["active"] = True
+            sim_ev["isSim"] = True
+            sim_ev["training"] = True
+            eew_list.append(sim_ev)
         ob = STATE["obs"]
         if ob and ob.get("sim") and now - (ob.get("report_ts") or 0) > 600:
             STATE["obs"] = None
+
+        # ---- 震源推定整合 ----
+        # 同一个地震会被多家同时报（JMA / CapQuake / CWA / GQ…），各自算的震源
+        # 能差几十公里。这里按「时间+距离接近」认定同一场，加权融成一个推定震源，
+        # 并把离散度作为误差一起下发。GQ 的全球震源是否参与，由设置里的开关决定。
+        try:
+            gq_on = bool(_load_settings().get("gqOrigin", True))
+            pool = []
+            def _src_of(e):
+                """GQ 事件的 source 有时是 'gq'，统一成 'globalquake'，否则权重表和
+                「全球震源开关」都认不出来。"""
+                s0 = e.get("source") or ""
+                if e.get("kind") == "gq" and s0 in ("", "gq", "GQ"):
+                    return "globalquake"
+                return s0 or "unknown"
+
+            for e in eew_list:
+                # 演练是虚拟事件，和真实地震的震源推定必须完全隔离：
+                # 既不能拿真实报文给演练「抄答案」，也不能让演练的震源污染真实结果。
+                if e.get("source") == "sim" or (e.get("uid") or "").startswith("SIM-"):
+                    continue
+                src = _src_of(e)
+                ev2 = dict(e)
+                ev2["_src"] = src
+                pool.append(ev2)
+            for e in gq_multi:
+                if e.get("uid") in seen_uid:
+                    continue
+                ev2 = dict(e)
+                ev2["_src"] = "globalquake"
+                pool.append(ev2)
+            fused = []
+            for e in eew_list:
+                ev3 = dict(e)
+                if e.get("source") == "sim" or (e.get("uid") or "").startswith("SIM-"):
+                    # 演练的推定已在 sim 线程里用「台站反演 + 震度质心」算好了，
+                    # 这里原样保留，绝不能拿真实事件的报文去覆盖它。
+                    fused.append(ev3)
+                    continue
+                src = _src_of(e)
+                f = origin_fusion.fuse_for(e, pool, gq_enabled=gq_on, self_source=src)
+                if f:
+                    ev3["origin_fused"] = f
+                fused.append(ev3)
+            eew_list = fused
+        except Exception:
+            traceback.print_exc()
+
         return {
             "ts": now,
             "version": VERSION,
@@ -2048,7 +2300,8 @@ def refresh_sources_meta():
         rt = SRC_RUNTIME.setdefault(_rt_key(src["id"]), {
             "ok": None, "err": None, "latency_ms": 0,
             "last_ok_ts": 0, "last_ok_str": "", "errors_total": 0,
-            "last_err_ts": 0, "has_data": False,
+            "last_err_ts": 0, "last_err": "", "last_err_str": "",
+            "last_report_ts": 0, "last_report_str": "", "has_data": False,
         })
         item = {k: src[k] for k in ("id", "country", "kind", "name", "name_zh", "url", "poll")}
         item["provider"] = src.get("provider") or ("P2PQuake" if src["id"] == "jma_obs" else "Wolfx")
@@ -2056,6 +2309,8 @@ def refresh_sources_meta():
         item["enabled"] = src_enabled(src["id"])
         item["has_token"] = sources.has_token(src)
         item.update(rt)
+        item["last_report_age_s"] = (round(now - rt["last_report_ts"], 1)
+                                     if rt.get("last_report_ts") else None)
         if not src_enabled(src["id"]):
             item["state"] = "off"
             item["age_s"] = None
@@ -2128,9 +2383,57 @@ def refresh_sources_meta():
 
 PRIMARY_KEEP = 0.25          # 新源要比现主源快 25% 以上才换（防抖）
 _PRIMARY_PREV = {}
+_PRIMARY_FORCE_PATH = os.path.join(DATA_DIR, "source_primary.json")
+_PRIMARY_FORCE = {}
+_PRIMARY_FORCE_LOADED = False
+
+
+def _primary_force_load():
+    global _PRIMARY_FORCE, _PRIMARY_FORCE_LOADED
+    if _PRIMARY_FORCE_LOADED:
+        return
+    _PRIMARY_FORCE_LOADED = True
+    try:
+        with open(_PRIMARY_FORCE_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _PRIMARY_FORCE = {str(k): str(v) for k, v in (d.get("force") or {}).items() if v}
+    except (OSError, ValueError):
+        _PRIMARY_FORCE = {}
+
+
+def _primary_force_save():
+    try:
+        os.makedirs(os.path.dirname(_PRIMARY_FORCE_PATH), exist_ok=True)
+        tmp = _PRIMARY_FORCE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"force": _PRIMARY_FORCE}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _PRIMARY_FORCE_PATH)
+    except OSError:
+        pass
+
+
+def set_primary_force(sid, auto=False):
+    """手动指定/清除某个数据源组的主源；auto=True 表示交回自动选择。"""
+    _primary_force_load()
+    if auto and not sid:
+        _PRIMARY_FORCE.clear()
+    else:
+        src = next((x for x in sources.SOURCES if x["id"] == str(sid)), None)
+        if src is None:
+            return False, "没有这个数据源"
+        group = "%s|%s" % (src.get("country") or "OT", src.get("kind") or "")
+        if auto:
+            _PRIMARY_FORCE.pop(group, None)
+        else:
+            _PRIMARY_FORCE[group] = str(sid)
+    _primary_force_save()
+    _PRIMARY_PREV.clear()
+    return True, ""
 
 
 def pick_primary():
+    _primary_force_load()
     """每 10 秒挑一次「延迟最低的源」，同类之间比（eew 对 eew、obs 对 obs）。
 
     用的是最近几次延迟的中位数，不是单次值：单次延迟抖一下就让主源跳来跳去，
@@ -2155,20 +2458,28 @@ def pick_primary():
     for (country, kind), arr in buckets.items():
         arr.sort(key=lambda x: x[0])
         best = arr[0]
-        # 防抖：台湾有 P-Alert 和 TREM 两个测站源，两边延迟接近（都在 1~2 秒）时
-        # 谁赢谁输全靠抖动。这里要求新源比现主源快 25% 才换手，否则保持原样——
-        # 前端同一时刻只画主源那一个，换手太勤画面就会来回闪。
-        prev = _PRIMARY_PREV.get((country, kind))
-        if prev and prev != best[1]:
-            cur = next((x for x in arr if x[1] == prev), None)
-            if cur is not None and best[0] * (1 + PRIMARY_KEEP) > cur[0]:
-                best = cur
-        _PRIMARY_PREV[(country, kind)] = best[1]
+        forced = _PRIMARY_FORCE.get("%s|%s" % (country or "OT", kind))
+        forced_cur = next((x for x in arr if x[1] == forced), None) if forced else None
+        manual = forced_cur is not None
+        if manual:
+            best = forced_cur
+            _PRIMARY_PREV[(country, kind)] = best[1]
+        else:
+            # 防抖：台湾有 P-Alert 和 TREM 两个测站源，两边延迟接近（都在 1~2 秒）时
+            # 谁赢谁输全靠抖动。这里要求新源比现主源快 25% 才换手，否则保持原样——
+            # 前端同一时刻只画主源那一个，换手太勤画面就会来回闪。
+            prev = _PRIMARY_PREV.get((country, kind))
+            if prev and prev != best[1]:
+                cur = next((x for x in arr if x[1] == prev), None)
+                if cur is not None and best[0] * (1 + PRIMARY_KEEP) > cur[0]:
+                    best = cur
+            _PRIMARY_PREV[(country, kind)] = best[1]
         out.setdefault(kind, {})[country or "OT"] = {
             "id": best[1],
             "latency_ms": best[0],
             "name": best[2].get("name_zh") or best[2].get("name"),
             "provider": best[2].get("provider"),
+            "manual": manual,
             "candidates": [
                 {"id": i, "latency_ms": l, "name": n.get("name_zh") or n.get("name")}
                 for l, i, n in arr
@@ -2323,6 +2634,17 @@ class Handler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=WEB_DIR, **kwargs)
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        # 前端 html/js/css 不缓存：升级后 WebView 常把旧 app.js 留在磁盘缓存里，
+        # 表现为「改了但界面没变」；每次刷新都重新校验最稳。
+        p = (getattr(self, "path", "") or "").split("?")[0].lower()
+        if p in ("", "/") or p.endswith((".html", ".js", ".css")):
+            try:
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            except Exception:
+                pass
 
     def log_message(self, fmt, *args):
         pass
@@ -2640,6 +2962,14 @@ class Handler(SimpleHTTPRequestHandler):
                 local = (qs.get("local") or ["0"])[0] in ("1", "true")
                 self._json(history.query(days, minmag, limit, local_only=local))
                 return
+            if path == "/api/tsunami/history":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                limit = max(1, min(200, int(float((qs.get("limit") or ["80"])[0]))))
+                _tsu_hist_load()
+                with _TSU_HIST_LOCK:
+                    items = list(_TSU_HIST[:limit])
+                self._json({"ok": True, "items": items})
+                return
             if path == "/api/stats":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 days = max(1, min(90, int(float((qs.get("days") or ["7"])[0]))))
@@ -2851,6 +3181,24 @@ class Handler(SimpleHTTPRequestHandler):
                 pass
             publish()
             return self._json({"ok": True, "id": sid, "enabled": on})
+        if path == "/api/source/primary":
+            u = self._user()
+            if not u:
+                return self._json({"ok": False, "error": "未登录"}, 401)
+            sid = str(body.get("id") or "").strip()
+            auto = bool(body.get("auto"))
+            ok, err = set_primary_force(sid, auto=auto)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            prev = current_bucket()
+            try:
+                enter(bucket_of(u))
+                with LOCK:
+                    STATE["primary"] = pick_primary()
+            finally:
+                enter(prev)
+            publish()
+            return self._json({"ok": True, "id": sid, "auto": auto})
         if path in ("/api/bili/qr/new", "/api/bili/logout"):
             u = self._user()
             if not u:
@@ -3066,6 +3414,31 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"ok": True})
         if path == "/api/sim":
             self._sim(body)
+            return
+        if path == "/api/tsunami/sim":
+            u = self._user()
+            if not u:
+                return self._json({"ok": False, "error": "未登录"}, 401)
+            level = str(body.get("level") or "forecast").lower()
+            t = _drill_tsunami(level)
+            if t is None:
+                return self._json({"ok": False, "error": "未知的海啸演练级别"}, 400)
+            prev = current_bucket()
+            try:
+                enter(bucket_of(u))
+                with LOCK:
+                    STATE["tsunami"] = t
+            finally:
+                enter(prev)
+            publish()
+            return self._json({"ok": True, "level": level})
+        if path == "/api/game/new":
+            # 猜震源游戏：和演练同一套时间轴，但真值由服务端随机生成，
+            # 前端拿不到 lat/lon/mag/depth 真值（只下发 sim_true 供内部评分）。
+            self._game_new(body)
+            return
+        if path == "/api/game/answer":
+            self._game_answer(body)
             return
         if path == "/api/sim/speed":
             # 演练倍速（空格切换）。只认 1× 与 3×，避免前端传个 0.01 把时间轴拖死。
@@ -3318,8 +3691,78 @@ class Handler(SimpleHTTPRequestHandler):
         _snd_enqueue(paths, prio, tag, ttl)
         self._json({"ok": True, "count": len(paths), "prio": prio, "tag": tag})
 
-    def _sim(self, body):
-        country = "JP" if str(body.get("country", "CN")).upper() == "JP" else "CN"
+    def _game_new(self, body):
+        """开一局猜震源：服务端随机真值 → 走演练时间轴 → 前端只见测站反应。"""
+        country = _norm_game_country(body.get("country", "JP"))
+        base = random.choice(SIM_PRESETS[country])
+        # 在预设点附近抖动，保证落在台网覆盖内（有站可摇），又不固定
+        lat = round(base[1] + random.uniform(-1.6, 1.6), 3)
+        lon = round(base[2] + random.uniform(-1.8, 1.8), 3)
+        mag = round(random.uniform(5.5, 7.7), 1)
+        depth = float(random.choice([8, 10, 12, 15, 18, 22, 28, 35, 45, 60]))
+        uid = "g%d" % int(time.time() * 1000)
+        try:
+            place = place_of(lat, lon, country)
+        except Exception:
+            place = base[0]
+        # 复用演练：把随机真值塞进 body，带 game_uid 让 _sim 走游戏分支
+        b = {"country": country, "lat": lat, "lon": lon, "mag": mag,
+             "depth": depth, "place": place}
+        # _sim 内部会返回响应（带 game/country）；真值已存 GAME[uid] 供评分。
+        self._sim(b, game_uid=uid)
+
+    def _game_answer(self, body):
+        """提交猜测：后端用真值算误差与得分，返回揭晓数据（含真值）。"""
+        g = str(body.get("game", "")).strip()
+        with GAME_LOCK:
+            rec = GAME.get(g)
+        if not rec:
+            self._json({"ok": False, "error": "没有进行中的对局"}, 404)
+            return
+        truth = rec["truth"]
+        try:
+            glat = float(body.get("lat"))
+            glon = float(body.get("lon"))
+            gmag = float(body.get("mag"))
+            gdep = float(body.get("depth"))
+        except (TypeError, ValueError):
+            self._json({"ok": False, "error": "答案参数错误"}, 400)
+            return
+
+        def hav(a, b, c, d):
+            R = 6371.0
+            p1, p2 = math.radians(a), math.radians(c)
+            dp = math.radians(c - a); dl = math.radians(d - b)
+            h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+            return 2 * R * math.asin(min(1.0, math.sqrt(h)))
+
+        dist = hav(glat, glon, truth["lat"], truth["lon"])  # km
+        dmag = abs(gmag - truth["mag"])
+        ddep = abs(gdep - truth["depth"])
+        # 评分：位置 50（150km 内线性）、震级 30（±1.5 内）、深度 20（±60km 内）
+        s_loc = max(0.0, 50 * (1 - dist / 150.0))
+        s_mag = max(0.0, 30 * (1 - dmag / 1.5))
+        s_dep = max(0.0, 20 * (1 - ddep / 60.0))
+        total = round(s_loc + s_mag + s_dep, 1)
+        rank = ("S" if total >= 90 else "A" if total >= 75 else "B" if total >= 60
+                else "C" if total >= 40 else "D")
+        ans = {"lat": glat, "lon": glon, "mag": gmag, "depth": gdep}
+        with GAME_LOCK:
+            rec["answer"] = ans
+            rec["result"] = {"score": total, "rank": rank,
+                             "dist_km": round(dist, 1),
+                             "dmag": round(dmag, 2), "ddep": round(ddep, 1),
+                             "s_loc": round(s_loc, 1), "s_mag": round(s_mag, 1),
+                             "s_dep": round(s_dep, 1)}
+        self._json({"ok": True, "truth": truth, "answer": ans,
+                    "result": rec["result"]})
+
+    def _sim(self, body, game_uid=None):
+        # 猜震源游戏：country 已由 _game_new 归一（JP/TW），直接用，别降级成 CN
+        if game_uid:
+            country = _norm_game_country(body.get("country", "JP"))
+        else:
+            country = "JP" if str(body.get("country", "CN")).upper() == "JP" else "CN"
         preset = random.choice(SIM_PRESETS[country])
         has_pos = body.get("lat") is not None and body.get("lon") is not None
         try:
@@ -3330,12 +3773,22 @@ class Handler(SimpleHTTPRequestHandler):
         except (TypeError, ValueError):
             self._json({"ok": False, "error": "参数错误"}, 400)
             return
+        is_game = bool(game_uid)
         # 地名必须跟坐标对得上：用户给了坐标就按坐标反查，只有用预设震源时才用预设名
         place = str(body.get("place") or "").strip()[:40]
         if not place:
             place = place_of(lat, lon, country) if has_pos else preset[0]
         now = time.time()
-        uid = "SIM-%d" % int(now * 1000)
+        uid = ("GAME-%s" % game_uid) if is_game else ("SIM-%d" % int(now * 1000))
+        if is_game:
+            # 真值只留服务端，评分时比对用；下发的前端事件里带的是估算解。
+            with GAME_LOCK:
+                GAME[game_uid] = {
+                    "truth": {"lat": lat, "lon": lon, "mag": round(mag, 1),
+                              "depth": round(depth, 1), "country": country,
+                              "place": place},
+                    "answer": None, "ts": now, "uid": uid,
+                }
         # 起点只有「真值」，没有任何报——第一报要等台站真的摇起来（见 sim_sequence）。
         # 所以这里先挂一个 pending 对象：前端拿它显示「台站检测中」，
         # 不占主卡、不进警报列表、也不给镜头。
@@ -3359,6 +3812,7 @@ class Handler(SimpleHTTPRequestHandler):
             "pref_intensity": {},
             "title": "演练（非真实地震）",
             "pending": True,              # 还没到第一报：前端不要当成地震显示
+            "isGame": is_game,            # 猜震源游戏：前端据此藏起所有线索
             "raw": {"sim": True, "target_mag": mag},
         }
         with LOCK:
@@ -3381,7 +3835,11 @@ class Handler(SimpleHTTPRequestHandler):
             sim_sequence(uid, sim_true, country, place)
 
         threading.Thread(target=_run_sim, daemon=True).start()
-        self._json({"ok": True, "event": ev})
+        out = {"ok": True, "event": ev}
+        if is_game:
+            out["game"] = game_uid          # 前端拿它提交答案
+            out["country"] = country
+        self._json(out)
 
     def _stream(self):
         self.send_response(200)
